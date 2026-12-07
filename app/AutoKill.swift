@@ -85,6 +85,9 @@ final class AutoKiller {
     /// 倒计时结束（无论是否真的结束了）后清除“正在结束”标记
     func finished(_ name: String) { dying[name] = nil }
 
+    /// 实际执行了自动结束后才计入限速冷却（用户点「保留」或切回前台不会浪费冷却名额）
+    func recordKill() { lastKill = monoNow() }
+
     /// 返回本轮应自动结束的应用及原因（最多 1 个）；不满足条件返回 nil
     func decide(cfg: AutoKillConfig, apps: [AppUsage], cpu: CPUSnap?, mem: MemSnap?,
                 frontPid: pid_t, frontPath: String?) -> (AppUsage, String)? {
@@ -145,8 +148,8 @@ final class AutoKiller {
         }
 
         guard let p = pick else { return nil }
-        guard now - lastKill >= cfg.gap else { return nil }   // 限速
-        lastKill = now
+        guard dying.isEmpty else { return nil }              // 同一时间只进行一个倒计时
+        guard now - lastKill >= cfg.gap else { return nil }  // 限速
         cpuSince[p.0.name] = nil
         memSince[p.0.name] = nil
         dying[p.0.name] = now
@@ -172,10 +175,24 @@ func terminatePids(_ pids: [pid_t], grace: Double = 5, completion: @escaping (_ 
             for p in targets where kill(p, SIGTERM) != 0 && errno == EPERM { denied += 1 }
             if denied == targets.count { completion(0, true); return }
         }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + grace) {
-            let alive = targets.filter { kill($0, 0) == 0 }
-            alive.forEach { kill($0, SIGKILL) }
-            DispatchQueue.main.async { completion(alive.count, false) }
+        DispatchQueue.global(qos: .utility).async {
+            let deadline = monoNow() + grace
+            var alive = targets.filter { kill($0, 0) == 0 }
+            while !alive.isEmpty && monoNow() < deadline {
+                usleep(250_000)
+                alive = alive.filter { kill($0, 0) == 0 }
+            }
+            var forced = 0
+            var denied = 0
+            for p in alive {
+                if kill(p, SIGKILL) == 0 {
+                    forced += 1
+                } else if errno == EPERM {
+                    denied += 1
+                }
+            }
+            let allDenied = !alive.isEmpty && denied == alive.count && forced == 0
+            DispatchQueue.main.async { completion(forced, allDenied) }
         }
     }
 }

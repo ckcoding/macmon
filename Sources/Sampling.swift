@@ -37,11 +37,15 @@ struct Config {
     var sound: String = "Glass"
 }
 
-let iso: DateFormatter = {
-    let f = DateFormatter()
-    f.dateFormat = "yyyy-MM-dd HH:mm:ss"
-    return f
-}()
+/// 线程安全的时间格式化（替代非线程安全的全局 DateFormatter）
+func isoNow(_ date: Date = Date()) -> String {
+    var t = time_t(date.timeIntervalSince1970)
+    var tm = Darwin.tm()
+    localtime_r(&t, &tm)
+    var buf = [CChar](repeating: 0, count: 32)
+    strftime(&buf, buf.count, "%Y-%m-%d %H:%M:%S", &tm)
+    return String(cString: buf)
+}
 
 // MARK: - 小工具
 
@@ -178,7 +182,7 @@ final class Logger {
     func write(_ s: String) {
         if echo { out(s) }
         guard let p = path else { return }
-        let line = "[\(iso.string(from: Date()))] " + s + "\n"
+        let line = "[\(isoNow())] " + s + "\n"
         q.async {
             self.writes += 1
             if self.writes % 50 == 0,
@@ -214,7 +218,7 @@ struct CPUSnap {
 }
 
 final class CPUSampler {
-    private var prev: [(u: Int, s: Int, i: Int)] = []
+    private var prev: [(u: UInt32, n: UInt32, s: UInt32, i: UInt32)] = []
 
     func sample() -> CPUSnap? {
         var numCPUs: natural_t = 0
@@ -227,22 +231,25 @@ final class CPUSampler {
             let sz = MemoryLayout<integer_t>.stride * Int(infoCount)
             vm_deallocate(mach_task_self_, vm_address_t(UInt(bitPattern: p)), vm_size_t(sz))
         }
-        var cur: [(u: Int, s: Int, i: Int)] = []
+        var cur: [(u: UInt32, n: UInt32, s: UInt32, i: UInt32)] = []
         cur.reserveCapacity(Int(numCPUs))
         for c in 0..<Int(numCPUs) {
             let b = c * Int(CPU_STATE_MAX)
-            cur.append((Int(UInt32(bitPattern: p[b + Int(CPU_STATE_USER)])) + Int(UInt32(bitPattern: p[b + Int(CPU_STATE_NICE)])),
-                        Int(UInt32(bitPattern: p[b + Int(CPU_STATE_SYSTEM)])),
-                        Int(UInt32(bitPattern: p[b + Int(CPU_STATE_IDLE)]))))
+            cur.append((UInt32(bitPattern: p[b + Int(CPU_STATE_USER)]),
+                        UInt32(bitPattern: p[b + Int(CPU_STATE_NICE)]),
+                        UInt32(bitPattern: p[b + Int(CPU_STATE_SYSTEM)]),
+                        UInt32(bitPattern: p[b + Int(CPU_STATE_IDLE)])))
         }
         defer { prev = cur }
         guard prev.count == cur.count else { return nil }
-        var du = 0, ds = 0, di = 0
+        var du: UInt64 = 0, ds: UInt64 = 0, di: UInt64 = 0
         var per: [Double] = []
         per.reserveCapacity(cur.count)
         for (a, b) in zip(cur, prev) {
-            // tick 计数器是 32 位，回绕时按 0 处理
-            let u = max(0, a.u - b.u), s = max(0, a.s - b.s), i = max(0, a.i - b.i)
+            // 无符号 32 位差分，自然处理计数器回绕
+            let u = UInt64(a.u &- b.u) + UInt64(a.n &- b.n)
+            let s = UInt64(a.s &- b.s)
+            let i = UInt64(a.i &- b.i)
             du += u; ds += s; di += i
             let t = u + s + i
             per.append(t > 0 ? Double(u + s) / Double(t) * 100 : 0)
@@ -332,6 +339,7 @@ func memSample() -> MemSnap? {
 
 struct ProcSample {
     let pid: pid_t
+    let startTime: UInt64  // 进程启动时间（防 PID 复用串名/错算差分）
     let name: String
     let app: String        // 所属应用（Helper 归到主应用名下）
     let appPath: String?   // 所属 .app 路径（取图标用）
@@ -353,7 +361,7 @@ func appIdentity(fromPath path: String, fallback: String) -> (String, String?) {
     return (fallback, nil)
 }
 
-private struct Ident { let name: String; let app: String; let appPath: String? }
+private struct Ident { let startTime: UInt64; let name: String; let app: String; let appPath: String? }
 private var nameCache: [pid_t: Ident] = [:]
 private var pidBuf: [pid_t] = []
 private var pathBuf = [CChar](repeating: 0, count: 4096)
@@ -381,8 +389,9 @@ func sampleProcs() -> [ProcSample] {
         }
         guard ok == 0 else { continue }   // 无权限（root 进程）或已退出
         alive += 1
+        let startTime = ri.ri_proc_start_abstime
         let ident: Ident
-        if let c = nameCache[pid] {
+        if let c = nameCache[pid], c.startTime == startTime {
             ident = c
         } else {
             pathBuf[0] = 0
@@ -398,11 +407,11 @@ func sampleProcs() -> [ProcSample] {
             }
             if name.isEmpty { name = "pid(\(pid))" }
             let (app, appPath) = appIdentity(fromPath: path, fallback: name)
-            ident = Ident(name: name, app: app, appPath: appPath)
+            ident = Ident(startTime: startTime, name: name, app: app, appPath: appPath)
             nameCache[pid] = ident
         }
         let cpuTicks = ri.ri_user_time &+ ri.ri_system_time
-        out.append(ProcSample(pid: pid, name: ident.name, app: ident.app, appPath: ident.appPath,
+        out.append(ProcSample(pid: pid, startTime: startTime, name: ident.name, app: ident.app, appPath: ident.appPath,
                               cpuNs: UInt64(Double(cpuTicks) * machToNs),
                               mem: ri.ri_phys_footprint,
                               diskR: ri.ri_diskio_bytesread,
@@ -729,15 +738,23 @@ func serviceName(_ port: UInt16) -> String? {
     case 443: return "HTTPS"
     case 80: return "HTTP"
     case 53: return "DNS"
+    case 853: return "DoT"
+    case 123: return "NTP"
     case 22: return "SSH"
     case 5223: return "APNs"
+    case 5353: return "mDNS"
     case 993: return "IMAP"
     case 587, 465, 25: return "SMTP"
     case 3478, 3479: return "STUN"
-    case 8080, 8443: return "HTTP 代理"
+    case 8080, 8443, 8000: return "HTTP 代理"
     case 5228: return "Google 推送"
     case 1080: return "SOCKS"
-    case 7890, 7891: return "代理"
+    case 7890, 7891, 7897: return "代理"
+    case 3306: return "MySQL"
+    case 5432: return "PostgreSQL"
+    case 6379: return "Redis"
+    case 27017: return "MongoDB"
+    case 3000, 5173: return "本地开发"
     default: return nil
     }
 }

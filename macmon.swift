@@ -37,15 +37,18 @@ func cmdRun(_ rest: ArraySlice<String>) {
     }
     engine.onSample = cfg.logSamples ? { logger.write($0) } : nil
     let sampler = CPUSampler()
+    let smc = SMCClient()
 
     while true {
-        let wall = Date()
+        let t0 = monoNow()
         let cpu = sampler.sample()
         let mem = memSample()
         let procs = sampleProcs()
-        let pc = engine.procCPUs(procs, wall: wall)
-        engine.evaluate(cpu: cpu, mem: mem, procList: pc, wall: wall)
-        let elapsed = Date().timeIntervalSince(wall)
+        let conns = connCounts(procs.map { $0.pid })
+        let pc = engine.procCPUs(procs, mono: t0, conns: conns)
+        let thermal = smc.sampleThermal()
+        engine.evaluate(cpu: cpu, mem: mem, procList: pc, thermal: thermal, mono: t0)
+        let elapsed = monoNow() - t0
         Thread.sleep(forTimeInterval: max(0.5, cfg.interval - elapsed))
     }
 }
@@ -59,32 +62,38 @@ struct StatusData {
     var mem: MemSnap?
     var procCPUs: [ProcCPU]
     var disk: (freeGB: Double, totalGB: Double)?
+    var thermal: ThermalSnap
 }
 
-func collectStatus(window: Double) -> StatusData {
+func collectStatus(window: Double, withConns: Bool = false) -> StatusData {
     let sampler = CPUSampler()
     _ = sampler.sample()
     var procsA = sampleProcs()
-    let tA = Date()
+    let tA = monoNow()
     Thread.sleep(forTimeInterval: window)
     let cpu = sampler.sample()
     let procsB = sampleProcs()
-    let tB = Date()
-    let dt = max(0.2, tB.timeIntervalSince(tA))
+    let tB = monoNow()
+    let dt = max(0.2, tB - tA)
+    let conns = withConns ? connCounts(procsB.map { $0.pid }) : [:]
 
     let prev: [pid_t: ProcSample] = Dictionary(procsA.map { ($0.pid, $0) }, uniquingKeysWith: { a, _ in a })
     procsA = []
     let me = getpid()
     var pc: [ProcCPU] = []
     for p in procsB where p.pid != me {
-        guard let prevNs = prev[p.pid]?.cpuNs, p.cpuNs >= prevNs else { continue }
-        let v = Double(p.cpuNs - prevNs) / 1_000_000_000.0 / dt * 100.0
-        pc.append(ProcCPU(p: p, pct: max(0, v), diskRate: 0))
+        guard let pr = prev[p.pid], p.startTime == pr.startTime, p.cpuNs >= pr.cpuNs else { continue }
+        let v = Double(p.cpuNs - pr.cpuNs) / 1_000_000_000.0 / dt * 100.0
+        let io = (p.diskR >= pr.diskR ? p.diskR - pr.diskR : 0)
+               + (p.diskW >= pr.diskW ? p.diskW - pr.diskW : 0)
+        let cc = conns[p.pid]
+        pc.append(ProcCPU(p: p, pct: max(0, v), diskRate: Double(io) / dt,
+                          conns: cc?.active ?? 0, listens: cc?.listening ?? 0))
     }
     pc.sort { $0.pct > $1.pct }
 
     return StatusData(cpu: cpu, load: loadAvg(), cores: ProcessInfo.processInfo.activeProcessorCount,
-                      mem: memSample(), procCPUs: pc, disk: diskFree())
+                      mem: memSample(), procCPUs: pc, disk: diskFree(), thermal: SMCClient().sampleThermal())
 }
 
 func cmdStatus(_ rest: ArraySlice<String>) {
@@ -92,7 +101,7 @@ func cmdStatus(_ rest: ArraySlice<String>) {
     parseFlags(rest, &cfg)
     let d = collectStatus(window: 1.0)
 
-    out("━━━━━━━━ macmon 系统快照 \(iso.string(from: Date())) ━━━━━━")
+    out("━━━━━━━━ macmon 系统快照 \(isoNow()) ━━━━━━")
     if let c = d.cpu {
         out(String(format: "CPU  忙碌 %.1f%%（用户 %.1f%% / 系统 %.1f%%）｜空闲 %.1f%%",
                    100 - c.idle, c.user, c.sys, c.idle))
@@ -111,6 +120,24 @@ func cmdStatus(_ rest: ArraySlice<String>) {
     }
     if let dsk = d.disk {
         out(String(format: "磁盘 /  剩余 %.1fGB（共 %.0fGB）", dsk.freeGB, dsk.totalGB))
+    }
+    if d.thermal.cpuTemp != nil || d.thermal.hasFans || d.thermal.isThrottling {
+        var parts: [String] = []
+        if let temp = d.thermal.cpuTemp { parts.append(String(format: "CPU %.1f°C", temp)) }
+        if d.thermal.hasFans {
+            let fansStr = d.thermal.fans.map {
+                String(format: "风扇%d %.0f RPM（%d%%%@）", $0.index + 1, $0.currentRPM, $0.pct, $0.manual ? "·手动" : "")
+            }.joined(separator: " / ")
+            parts.append(fansStr)
+        }
+        if d.thermal.isThrottling {
+            parts.append("正在降频（限速 \(min(d.thermal.speedLimit, d.thermal.schedulerLimit))%）")
+        } else if d.thermal.lowPowerMode {
+            parts.append("低电量模式（限频中）")
+        } else {
+            parts.append("频率满血 100%")
+        }
+        out("散热 " + parts.joined(separator: "｜"))
     }
 
     out("")
@@ -162,29 +189,69 @@ func cmdStatus(_ rest: ArraySlice<String>) {
         tips += 1
         out(String(format: "  ⚠️ 磁盘剩余 %.1fGB", dsk.freeGB))
     }
+    if d.thermal.isThrottling {
+        tips += 1
+        out("  ❌ 机器过热，正在降频（CPU 限速 \(d.thermal.speedLimit)%）")
+    } else if d.thermal.lowPowerMode {
+        tips += 1
+        out("  ⚠️ 已开启低电量模式，系统会主动限制 CPU 频率")
+    }
     if tips == 0 { out("  ✅ 看起来正常") }
 }
 
 func cmdTop(_ rest: ArraySlice<String>) {
     var cfg = Config()
     var by = "cpu"
+    var byApp = false
     var arr = Array(rest)
     if let i = arr.firstIndex(of: "--by"), i + 1 < arr.count {
         by = arr[i + 1]
         arr.removeSubrange(i...i + 1)
     }
+    if let i = arr.firstIndex(of: "--apps") {
+        byApp = true
+        arr.remove(at: i)
+    }
     parseFlags(arr[...], &cfg)
     let n = max(1, cfg.topN)
 
-    let d = collectStatus(window: 1.0)
-    out("macmon top（1 秒窗口）\(iso.string(from: Date()))")
-    if by == "mem" {
+    let d = collectStatus(window: 1.0, withConns: by == "conn")
+    out("macmon top（1 秒窗口，按\(byApp ? "应用" : "进程")）\(isoNow())")
+    if byApp {
+        var apps = groupByApp(d.procCPUs)
+        switch by {
+        case "mem":  apps.sort { $0.mem > $1.mem }
+        case "disk": apps.sort { $0.diskRate > $1.diskRate }
+        case "conn": apps.sort { ($0.conns, $0.listens) > ($1.conns, $1.listens) }
+        default:     apps.sort { $0.pct > $1.pct }
+        }
+        out("CPU%       内存       磁盘IO     连接  进程数  应用")
+        for a in apps.prefix(n) {
+            out(String(format: "%5.1f%% %10@ %10@ %5d %6d  %@",
+                       a.pct, bytes(a.mem), rate(a.diskRate), a.conns, a.pids.count, a.name))
+        }
+        return
+    }
+    switch by {
+    case "mem":
         let sorted = d.procCPUs.sorted { $0.p.mem > $1.p.mem }
         out("内存       CPU%     PID  进程")
         for t in sorted.prefix(n) {
             out(String(format: "%-10@ %6.1f %7d  %@", bytes(t.p.mem), t.pct, t.p.pid, t.p.name))
         }
-    } else {
+    case "disk":
+        let sorted = d.procCPUs.sorted { $0.diskRate > $1.diskRate }
+        out("磁盘IO       CPU%     PID  进程")
+        for t in sorted.prefix(n) {
+            out(String(format: "%-10@ %6.1f %7d  %@", rate(t.diskRate), t.pct, t.p.pid, t.p.name))
+        }
+    case "conn":
+        let sorted = d.procCPUs.sorted { ($0.conns, $0.listens) > ($1.conns, $1.listens) }
+        out("连接  监听     CPU%     PID  进程")
+        for t in sorted.prefix(n) {
+            out(String(format: "%4d  %4d  %6.1f%% %7d  %@", t.conns, t.listens, t.pct, t.p.pid, t.p.name))
+        }
+    default:
         out("CPU%       内存     PID  进程")
         for t in d.procCPUs.prefix(n) {
             out(String(format: "%5.1f%% %10@ %7d  %@", t.pct, bytes(t.p.mem), t.p.pid, t.p.name))
@@ -290,6 +357,8 @@ func escXML(_ s: String) -> String {
     s.replacingOccurrences(of: "&", with: "&amp;")
         .replacingOccurrences(of: "<", with: "&lt;")
         .replacingOccurrences(of: ">", with: "&gt;")
+        .replacingOccurrences(of: "\"", with: "&quot;")
+        .replacingOccurrences(of: "'", with: "&apos;")
 }
 
 func cmdUninstall() {
@@ -339,7 +408,7 @@ func printUsage() {
     用法：
       macmon run [选项]          持续监控，超阈值发通知（建议配合 install 常驻）
       macmon status              打印当前系统资源快照 + 诊断
-      macmon top [--by cpu|mem]  查看最吃资源的进程
+      macmon top [--by cpu|mem|disk|conn] [--apps]  查看最吃资源的进程/应用
       macmon install [选项]      安装 LaunchAgent：开机自启、崩溃自动拉起
       macmon uninstall           卸载 LaunchAgent
       macmon test-notify         发一条测试通知，确认通知通道正常

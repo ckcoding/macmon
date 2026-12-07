@@ -120,7 +120,8 @@ final class WebhookSender {
     func send(_ h: Webhook, category: String, title: String, body: String,
               completion: @escaping (_ ok: Bool, _ msg: String) -> Void) {
         guard let req = Self.request(h, category: category, title: title, body: body) else {
-            completion(false, "地址无效（需要以 https:// 开头）"); return
+            let hint = h.kind == .custom ? "地址无效（需要以 http:// 或 https:// 开头）" : "地址无效（需要以 https:// 开头）"
+            completion(false, hint); return
         }
         lock.lock()
         guard inflight < maxInflight else { lock.unlock(); completion(false, "发送队列已满，已丢弃"); return }
@@ -138,7 +139,7 @@ final class WebhookSender {
     // MARK: - 组装请求
 
     static func message(title: String, body: String) -> String {
-        "【MacMon · \(computerName)】\(title)\n\(body)\n\(iso.string(from: Date()))"
+        "【MacMon · \(computerName)】\(title)\n\(body)\n\(isoNow())"
     }
 
     static func request(_ h: Webhook, category: String, title: String, body: String) -> URLRequest? {
@@ -147,6 +148,7 @@ final class WebhookSender {
         let local = host == "localhost" || host == "127.0.0.1" || host == "::1"
         guard scheme == "https" || (scheme == "http" && (local || h.kind == .custom)) else { return nil }
 
+        let secret = h.secret.trimmingCharacters(in: .whitespacesAndNewlines)
         let text = message(title: title, body: body)
         var payload: [String: Any]
         switch h.kind {
@@ -154,20 +156,20 @@ final class WebhookSender {
             payload = ["msgtype": "text", "text": ["content": text]]
         case .dingtalk:
             payload = ["msgtype": "text", "text": ["content": text]]
-            if !h.secret.isEmpty {
+            if !secret.isEmpty {
                 // 钉钉加签：sign = urlEncode(base64(HmacSHA256(key: secret, msg: "timestamp\nsecret")))
                 let ts = String(Int64(Date().timeIntervalSince1970 * 1000))
-                let mac = HMAC<SHA256>.authenticationCode(for: Data("\(ts)\n\(h.secret)".utf8), using: SymmetricKey(data: Data(h.secret.utf8)))
+                let mac = HMAC<SHA256>.authenticationCode(for: Data("\(ts)\n\(secret)".utf8), using: SymmetricKey(data: Data(secret.utf8)))
                 let sign = Data(mac).base64EncodedString()
                     .addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
                 urlStr += (urlStr.contains("?") ? "&" : "?") + "timestamp=\(ts)&sign=\(sign)"
             }
         case .feishu:
             payload = ["msg_type": "text", "content": ["text": text]]
-            if !h.secret.isEmpty {
+            if !secret.isEmpty {
                 // 飞书签名：sign = base64(HmacSHA256(key: "timestamp\nsecret", msg: 空))
                 let ts = String(Int64(Date().timeIntervalSince1970))
-                let mac = HMAC<SHA256>.authenticationCode(for: Data(), using: SymmetricKey(data: Data("\(ts)\n\(h.secret)".utf8)))
+                let mac = HMAC<SHA256>.authenticationCode(for: Data(), using: SymmetricKey(data: Data("\(ts)\n\(secret)".utf8)))
                 payload["timestamp"] = ts
                 payload["sign"] = Data(mac).base64EncodedString()
             }

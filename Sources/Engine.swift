@@ -10,15 +10,16 @@ final class Engine {
     let onAlert: (_ category: String, _ title: String, _ body: String) -> Void
 
     private var prevProcs: [pid_t: ProcSample] = [:]
-    private var prevWall: Date? = nil
+    private var prevMono: Double? = nil
+    private var prevEvalMono: Double? = nil
     private var prevSwapUsed: UInt64? = nil
     private var prevSwapIn: UInt64? = nil
     private var prevSwapOut: UInt64? = nil
     private var cpuStrikes = 0
-    private var cooldowns: [String: Date] = [:]
-    private var hogPid: pid_t? = nil
-    private var hogSince: Date? = nil
-    private var appHogSince: [String: Date] = [:]
+    private var cooldowns: [String: Double] = [:]
+    private var procHogSince: [pid_t: Double] = [:]
+    private var appHogSince: [String: Double] = [:]
+    private var thermalSince: Double? = nil
     private var sampleCount = 0
     private(set) var lastApps: [AppUsage] = []
 
@@ -27,20 +28,31 @@ final class Engine {
         self.onAlert = onAlert
     }
 
-    // 单周期进程 CPU%（按累计 CPU 时间差分）
-    func procCPUs(_ procs: [ProcSample], wall: Date, conns: [pid_t: ConnCount] = [:]) -> [ProcCPU] {
+    /// 系统休眠唤醒后重置瞬态持续计时，避免跨休眠误报
+    func resetTransientState() {
+        cpuStrikes = 0
+        procHogSince.removeAll()
+        appHogSince.removeAll()
+        thermalSince = nil
+        prevSwapUsed = nil
+        prevSwapIn = nil
+        prevSwapOut = nil
+    }
+
+    // 单周期进程 CPU%（按单调时钟 + 累计 CPU 时间差分，校验 startTime 防 PID 复用）
+    func procCPUs(_ procs: [ProcSample], mono: Double = monoNow(), conns: [pid_t: ConnCount] = [:]) -> [ProcCPU] {
         defer {
-            prevWall = wall
+            prevMono = mono
             prevProcs = Dictionary(procs.map { ($0.pid, $0) }, uniquingKeysWith: { a, _ in a })
         }
-        guard let pw = prevWall else { return [] }
-        let dt = wall.timeIntervalSince(pw)
+        guard let pm = prevMono else { return [] }
+        let dt = mono - pm
         guard dt >= 0.2 else { return [] }
         let me = getpid()
         var list: [ProcCPU] = []
         list.reserveCapacity(procs.count)
         for p in procs where p.pid != me {
-            if let prev = prevProcs[p.pid], p.cpuNs >= prev.cpuNs {
+            if let prev = prevProcs[p.pid], p.startTime == prev.startTime, p.cpuNs >= prev.cpuNs {
                 let v = Double(p.cpuNs - prev.cpuNs) / 1_000_000_000.0 / dt * 100.0
                 let io = (p.diskR >= prev.diskR ? p.diskR - prev.diskR : 0)
                        + (p.diskW >= prev.diskW ? p.diskW - prev.diskW : 0)
@@ -52,12 +64,11 @@ final class Engine {
         return list.sorted { $0.pct > $1.pct }
     }
 
-    private func canAlert(_ key: String) -> Bool {
-        let now = Date()
-        if let last = cooldowns[key], now.timeIntervalSince(last) < cfg.cooldown { return false }
+    private func canAlert(_ key: String, now: Double = monoNow()) -> Bool {
+        if let last = cooldowns[key], now - last < cfg.cooldown { return false }
         cooldowns[key] = now
         if cooldowns.count > 200 {   // 防止 key 无限增长
-            cooldowns = cooldowns.filter { now.timeIntervalSince($0.value) < cfg.cooldown }
+            cooldowns = cooldowns.filter { now - $0.value < cfg.cooldown }
         }
         return true
     }
@@ -83,8 +94,10 @@ final class Engine {
         alert(critical ? "kpressure.crit" : "kpressure.warn", title, b)
     }
 
-    func evaluate(cpu: CPUSnap?, mem: MemSnap?, procList: [ProcCPU], wall: Date) {
+    func evaluate(cpu: CPUSnap?, mem: MemSnap?, procList: [ProcCPU], thermal: ThermalSnap? = nil, mono: Double = monoNow()) {
         sampleCount += 1
+        let dt = prevEvalMono.map { max(0.5, mono - $0) } ?? cfg.interval
+        prevEvalMono = mono
         lastApps = groupByApp(procList)
 
         if let cb = onSample {
@@ -104,7 +117,7 @@ final class Engine {
         if let c = cpu {
             let busy = 100 - c.idle
             if busy >= cfg.cpuThreshold { cpuStrikes += 1 } else { cpuStrikes = 0 }
-            if cpuStrikes >= cfg.cpuSustained, canAlert("cpu") {
+            if cpuStrikes >= cfg.cpuSustained, canAlert("cpu", now: mono) {
                 var b = "忙碌 \(pct(busy))（用户 \(pct(c.user)) / 系统 \(pct(c.sys))），已持续约 \(Int(Double(cpuStrikes) * cfg.interval)) 秒"
                 let top = topAppsLine(byMem: false)
                 let appsSum = lastApps.reduce(0) { $0 + $1.pct } / Double(ProcessInfo.processInfo.activeProcessorCount)
@@ -119,44 +132,39 @@ final class Engine {
             }
         }
 
-        // 2) 单进程持续吃 CPU
-        if let top = procList.first(where: { $0.pct >= cfg.procCpuThreshold }) {
-            if hogPid == top.p.pid, let since = hogSince {
-                if wall.timeIntervalSince(since) >= cfg.procSustainSec {
-                    if canAlert("hog.\(top.p.pid)") {
-                        alert("hog", "🔥 进程占用过高",
-                              "\(top.p.name)（pid \(top.p.pid)）已持续占用 \(pct(top.pct)) CPU 超过 \(Int(cfg.procSustainSec / 60)) 分钟\n点菜单栏 MacMon 可一键结束")
-                    }
-                    hogSince = wall
-                }
-            } else {
-                hogPid = top.p.pid
-                hogSince = wall
+        // 2) 单进程持续吃 CPU（支持同时追踪多个高占用进程，避免轮流第一时计时清零）
+        var stillHotPids = Set<pid_t>()
+        for p in procList where p.pct >= cfg.procCpuThreshold {
+            stillHotPids.insert(p.p.pid)
+            let since = procHogSince[p.p.pid] ?? mono
+            procHogSince[p.p.pid] = since
+            if mono - since >= cfg.procSustainSec, canAlert("hog.\(p.p.pid)", now: mono) {
+                let mins = max(1, Int((cfg.procSustainSec / 60).rounded()))
+                alert("hog", "🔥 进程占用过高",
+                      "\(p.p.name)（pid \(p.p.pid)）已持续占用 \(pct(p.pct)) CPU 超过 \(mins) 分钟\n点菜单栏 MacMon 可一键结束")
             }
-        } else {
-            hogPid = nil
-            hogSince = nil
         }
+        procHogSince = procHogSince.filter { stillHotPids.contains($0.key) }
 
         // 3) 应用级（合并全部 Helper）持续吃 CPU —— 专治 Electron / Chrome
-        var stillHot = Set<String>()
+        var stillHotApps = Set<String>()
         for a in lastApps where a.pct >= cfg.appCpuThreshold {
-            stillHot.insert(a.name)
-            let since = appHogSince[a.name] ?? wall
+            stillHotApps.insert(a.name)
+            let since = appHogSince[a.name] ?? mono
             appHogSince[a.name] = since
-            if wall.timeIntervalSince(since) >= cfg.appSustainSec, canAlert("apphog.\(a.name)") {
+            if mono - since >= cfg.appSustainSec, canAlert("apphog.\(a.name)", now: mono) {
                 alert("apphog", "🔥 \(a.name) 持续吃 CPU",
                       "\(a.name) 共 \(a.pids.count) 个进程合计占用 \(String(format: "%.0f%%", a.pct)) CPU（≈\(String(format: "%.1f", a.pct / 100)) 个核），已超过 \(Int(cfg.appSustainSec)) 秒\n点菜单栏 MacMon 可一键结束")
             }
         }
-        appHogSince = appHogSince.filter { stillHot.contains($0.key) }
+        appHogSince = appHogSince.filter { stillHotApps.contains($0.key) }
 
         // 4) 内存不足 + swap 暴涨 + 单应用内存过大
         if let m = mem {
             let usedPct = Double(m.used) / Double(m.total) * 100.0
             let availMB = Double(m.avail) / 1048576.0
             if (usedPct >= cfg.memThreshold && m.pressure != .normal) || availMB <= cfg.availMinMB {
-                if canAlert("mem") {
+                if canAlert("mem", now: mono) {
                     var b = "已用 \(pct(usedPct))（\(bytes(m.used)) / \(bytes(m.total))），可用 \(bytes(m.avail))"
                     if m.swapTotal > 0 { b += "，Swap \(bytes(m.swapUsed)) / \(bytes(m.swapTotal))" }
                     let top = topAppsLine(byMem: true)
@@ -166,12 +174,12 @@ final class Engine {
             }
             if let prevS = prevSwapUsed {
                 let dMB = (Double(m.swapUsed) - Double(prevS)) / 1048576.0
-                if dMB >= cfg.swapGrowMB, canAlert("swap") {
-                    var b = "本周期（\(Int(cfg.interval))s）swap 增加 \(Int(dMB))MB，现 \(bytes(m.swapUsed))。内存严重不足，系统正在卡顿！"
+                if dMB >= cfg.swapGrowMB, canAlert("swap", now: mono) {
+                    var b = "本周期（\(Int(dt.rounded()))s）swap 增加 \(Int(dMB))MB，现 \(bytes(m.swapUsed))。内存严重不足，系统正在卡顿！"
                     if let pi = prevSwapIn, let po = prevSwapOut,
                        m.swapOuts >= po, m.swapIns >= pi {
-                        let outMBps = Double(m.swapOuts - po) * Double(hostPageSize()) / cfg.interval / 1048576.0
-                        let inMBps = Double(m.swapIns - pi) * Double(hostPageSize()) / cfg.interval / 1048576.0
+                        let outMBps = Double(m.swapOuts - po) * Double(hostPageSize()) / dt / 1048576.0
+                        let inMBps = Double(m.swapIns - pi) * Double(hostPageSize()) / dt / 1048576.0
                         b += String(format: " 换页速率：出 %.0fMB/s 入 %.0fMB/s", outMBps, inMBps)
                     }
                     alert("swap", "🚨 Swap 暴涨", b)
@@ -183,7 +191,7 @@ final class Engine {
 
             let limit = UInt64(Double(m.total) * cfg.appMemFraction)
             for a in lastApps where a.mem >= limit {
-                if canAlert("appmem.\(a.name)") {
+                if canAlert("appmem.\(a.name)", now: mono) {
                     alert("appmem", "🐘 \(a.name) 占用内存过大",
                           "\(a.name) 共 \(a.pids.count) 个进程合计占用 \(bytes(a.mem))（物理内存 \(bytes(m.total)) 的 \(Int(Double(a.mem) / Double(m.total) * 100))%）")
                 }
@@ -192,14 +200,30 @@ final class Engine {
 
         // 5) 单应用网络连接异常多（连接泄漏 / 疯狂发请求）
         for a in lastApps where Double(a.conns) >= cfg.appConnThreshold {
-            if canAlert("appconn.\(a.name)") {
+            if canAlert("appconn.\(a.name)", now: mono) {
                 alert("appconn", "🌐 \(a.name) 网络连接异常多",
-                      "\(a.name) 当前有 \(a.conns) 个网络连接，可能在疯狂发请求或连接泄漏。\n点菜单栏 MacMon → 应用旁的 ⓘ 查看它在连哪些地址")
+                      "\(a.name) 当前有 \(a.conns) 个网络连接，可能在疯狂发请求或连接泄漏。\n点菜单栏 MacMon → 应用旁的 🌐 查看它在连哪些地址")
             }
         }
 
-        // 6) 磁盘
-        if let d = diskFree(), d.freeGB <= cfg.diskMinGB, canAlert("disk") {
+        // 6) 过热降频持续超过 30 秒
+        if let t = thermal, t.isThrottling {
+            let since = thermalSince ?? mono
+            thermalSince = since
+            if mono - since >= 30, canAlert("thermal", now: mono) {
+                var parts: [String] = []
+                if let c = t.cpuTemp { parts.append(String(format: "CPU %.0f°C", c)) }
+                if t.speedLimit < 100 { parts.append("限速 \(t.speedLimit)%") }
+                let detail = parts.isEmpty ? "系统处于过热降频状态" : parts.joined(separator: "，")
+                let top = topAppsLine(byMem: false)
+                alert("thermal", "🌡 过热降频", detail + (top.isEmpty ? "" : "\nCPU 大户：\(top)"))
+            }
+        } else {
+            thermalSince = nil
+        }
+
+        // 7) 磁盘
+        if let d = diskFree(), d.freeGB <= cfg.diskMinGB, canAlert("disk", now: mono) {
             alert("disk", "💾 磁盘空间不足", String(format: "根分区剩余 %.1f GB（共 %.0f GB）", d.freeGB, d.totalGB))
         }
     }

@@ -1,0 +1,754 @@
+// MacMon — 风扇自动控制（保持温度 / 降频启动，速率自动 / 全速拉满）
+//
+// 安全原则：
+//   1. 默认关闭，用户按需开启；首次写入风扇需要一次性管理员授权安装极简 setuid 助手 macmon-fan。
+//   2. 助手只操作风扇 SMC 键并严格钳位到硬件 [minRPM, maxRPM]，不触碰任何其他 SMC 键。
+//   3. 退出应用、系统休眠、暂停监控或关闭风扇控制时，立即恢复系统自动控制。
+//   4. 死区防抖（转速变化 ≥4% 才写入）+ 回落温差（防频繁启停），极低开销。
+import Foundation
+import Darwin
+import IOKit.pwr_mgt
+
+// MARK: - 配置键与枚举
+
+enum FC {
+    static let enabled = "fanControlEnabled"
+    static let trigger = "fanTriggerMode"           // temperature | throttle | both
+    static let speed = "fanSpeedMode"               // auto | max
+    static let targetTemp = "fanTargetTemp"         // °C
+    static let hysteresis = "fanHysteresis"         // °C
+    static let minSpeedPct = "fanMinSpeedPct"       // %
+    static let cooldownSec = "fanThrottleCooldown"  // 秒
+}
+
+@_silgen_name("csr_check")
+private func _csr_check(_ mask: UInt32) -> Int32
+
+/// 是否允许加载未签名内核扩展（SIP 已关闭或 `csrutil enable --without kext`）
+func isSIPKextAllowed() -> Bool {
+    _csr_check(1 << 0) == 0
+}
+
+enum PL {
+    static let enabled = "perfLockEnabled"
+    static let mode = "perfLockMode"                 // precool | max
+    static let preventSleep = "perfLockPreventSleep"
+    static let disableLowPower = "perfLockDisableLowPower"
+    // 硬件级 MSR 锁频（需 SIP 关闭 + VoltageShift 驱动）
+    static let msrEnabled = "perfLockMSREnabled"
+    static let msrDisableBDProchot = "perfLockDisableBDProchot"
+    static let msrPowerLock = "perfLockPowerLock"
+    static let msrPL1 = "perfLockPL1"
+    static let msrPL2 = "perfLockPL2"
+    static let msrKeepTurbo = "perfLockKeepTurbo"
+    static let msrSafePause = "perfLockSafePause"
+    static let msrSafeTemp = "perfLockSafeTemp"
+}
+
+enum PerfLockMode: String, CaseIterable, Identifiable {
+    case passive = "passive"
+    case precool = "precool"
+    case max = "max"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .passive: return "不强行控扇"
+        case .precool: return "智能预冷"
+        case .max: return "全速锁扇"
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .passive: return "不强行拉高风扇（交给系统或普通温控），仅通过硬件 MSR 与电源策略阻止高温降频；空闲照常省电"
+        case .precool: return "提前介入散热（50°C 起步、75°C 拉满），兼顾防降频与压温"
+        case .max: return "风扇全程 100% 满速运行，适合长时间极限满载"
+        }
+    }
+}
+
+struct PerfLockConfig: Equatable {
+    var enabled: Bool = false
+    var mode: PerfLockMode = .passive
+    var preventSleep: Bool = true
+    var disableLowPower: Bool = true
+    // 硬件级 MSR 防降频
+    var msrEnabled: Bool = false
+    var msrDisableBDProchot: Bool = true
+    var msrPowerLock: Bool = true
+    var msrPL1: Int = 28
+    var msrPL2: Int = 45
+    var msrKeepTurbo: Bool = true
+    var msrSafePause: Bool = false
+    var msrSafeTemp: Double = 95
+
+    static func load(_ d: UserDefaults = .standard) -> PerfLockConfig {
+        func num(_ k: String, _ def: Double) -> Double {
+            guard d.object(forKey: k) != nil else { return def }
+            let x = d.double(forKey: k)
+            return x > 0 ? x : def
+        }
+        var c = PerfLockConfig()
+        c.enabled = d.bool(forKey: PL.enabled)
+        if let raw = d.string(forKey: PL.mode), let m = PerfLockMode(rawValue: raw) { c.mode = m }
+        c.preventSleep = d.object(forKey: PL.preventSleep) == nil ? true : d.bool(forKey: PL.preventSleep)
+        c.disableLowPower = d.object(forKey: PL.disableLowPower) == nil ? true : d.bool(forKey: PL.disableLowPower)
+        c.msrEnabled = d.bool(forKey: PL.msrEnabled)
+        c.msrDisableBDProchot = d.object(forKey: PL.msrDisableBDProchot) == nil ? true : d.bool(forKey: PL.msrDisableBDProchot)
+        c.msrPowerLock = d.object(forKey: PL.msrPowerLock) == nil ? true : d.bool(forKey: PL.msrPowerLock)
+        c.msrPL1 = Int(min(80, max(15, num(PL.msrPL1, 28))))
+        c.msrPL2 = Int(min(120, max(Double(c.msrPL1), num(PL.msrPL2, 45))))
+        c.msrKeepTurbo = d.object(forKey: PL.msrKeepTurbo) == nil ? true : d.bool(forKey: PL.msrKeepTurbo)
+        c.msrSafePause = d.bool(forKey: PL.msrSafePause)
+        c.msrSafeTemp = min(98, max(85, num(PL.msrSafeTemp, 95)))
+        return c
+    }
+}
+
+enum FanTriggerMode: String, CaseIterable, Identifiable {
+    case temperature = "temperature"
+    case throttle = "throttle"
+    case both = "both"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .temperature: return "保持温度"
+        case .throttle: return "降频启动"
+        case .both: return "温控 + 防降频"
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .temperature: return "CPU 超过目标温度时启动风扇，努力将温度压在目标线附近"
+        case .throttle: return "检测到系统过热降频时立即启动风扇，恢复并冷却后交回系统"
+        case .both: return "超过目标温度或发生降频，满足任一条件即启动风扇"
+        }
+    }
+}
+
+enum FanSpeedMode: String, CaseIterable, Identifiable {
+    case auto = "auto"
+    case max = "max"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .auto: return "速率自动"
+        case .max: return "拉满全速"
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .auto: return "按温度与降频程度平滑无级调节转速，兼顾散热与噪音"
+        case .max: return "触发后直接全速 100% 散热，尽快把温度压下来"
+        }
+    }
+}
+
+struct FanConfig: Equatable {
+    var enabled: Bool = false
+    var trigger: FanTriggerMode = .both
+    var speed: FanSpeedMode = .auto
+    var targetTemp: Double = 70
+    var hysteresis: Double = 5
+    var minSpeedPct: Double = 35
+    var cooldownSec: Double = 20
+
+    static func load(_ d: UserDefaults = .standard) -> FanConfig {
+        func num(_ k: String, _ def: Double) -> Double {
+            guard d.object(forKey: k) != nil else { return def }
+            let x = d.double(forKey: k)
+            return x > 0 ? x : def
+        }
+        var c = FanConfig()
+        c.enabled = d.bool(forKey: FC.enabled)
+        if let raw = d.string(forKey: FC.trigger), let t = FanTriggerMode(rawValue: raw) { c.trigger = t }
+        if let raw = d.string(forKey: FC.speed), let s = FanSpeedMode(rawValue: raw) { c.speed = s }
+        c.targetTemp = min(95, max(45, num(FC.targetTemp, 70)))
+        c.hysteresis = min(15, max(2, num(FC.hysteresis, 5)))
+        c.minSpeedPct = min(80, max(15, num(FC.minSpeedPct, 35)))
+        c.cooldownSec = min(120, max(5, num(FC.cooldownSec, 20)))
+        return c
+    }
+}
+
+// MARK: - 助手管理（安装 / 校验 / 调用 / 卸载）
+
+enum FanHelper {
+    static let installDir = "/Library/Application Support/MacMon"
+    static let installedPath = installDir + "/macmon-fan"
+    static let vsBinPath = installDir + "/voltageshift"
+    static let vsKextPath = installDir + "/VoltageShift.kext"
+
+    static var bundledPath: String? {
+        let p = Bundle.main.bundlePath + "/Contents/Helpers/macmon-fan"
+        return FileManager.default.isExecutableFile(atPath: p) ? p : nil
+    }
+
+    /// 检查助手是否已安装且具备 root setuid 权限
+    static func isAuthorized() -> Bool {
+        var st = stat()
+        guard stat(installedPath, &st) == 0 else { return false }
+        let isRoot = st.st_uid == 0
+        let hasSetuid = (st.st_mode & S_ISUID) != 0
+        let isExec = (st.st_mode & S_IXOTH) != 0
+        return isRoot && hasSetuid && isExec
+    }
+
+    /// 弹窗请求一次管理员密码，把打包在 App 内的 macmon-fan 安装为 setuid-root 助手
+    static func authorize(completion: @escaping (Bool, String) -> Void) {
+        guard let src = bundledPath else {
+            DispatchQueue.main.async { completion(false, "未找到内置助手程序，请重新运行 ./build.sh 编译") }
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let cmd = "mkdir -p '\(installDir)' && cp '\(shellEscape(src))' '\(installedPath)' && chown root:wheel '\(installedPath)' && chmod 4755 '\(installedPath)'"
+            let script = "do shell script \"\(esc(cmd))\" with administrator privileges"
+            let rc = sh("/usr/bin/osascript", ["-e", script], timeout: 60)
+            let ok = rc == 0 && isAuthorized()
+            let msg = ok ? "风扇控制已授权" : (rc == -2 ? "授权超时" : "已取消或授权失败")
+            DispatchQueue.main.async { completion(ok, msg) }
+        }
+    }
+
+    /// 先恢复自动，再移除特权助手
+    static func revoke(completion: @escaping (Bool, String) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = setAuto()
+            let cmd = "rm -f '\(installedPath)'"
+            let script = "do shell script \"\(esc(cmd))\" with administrator privileges"
+            let rc = sh("/usr/bin/osascript", ["-e", script], timeout: 60)
+            let ok = rc == 0 && !FileManager.default.fileExists(atPath: installedPath)
+            let msg = ok ? "已撤销风扇控制授权" : "取消或移除失败"
+            DispatchQueue.main.async { completion(ok, msg) }
+        }
+    }
+
+    @discardableResult
+    static func setAuto() -> Bool {
+        guard isAuthorized() else { return false }
+        return sh(installedPath, ["auto"], timeout: 3) == 0
+    }
+
+    @discardableResult
+    static func setMax() -> Bool {
+        guard isAuthorized() else { return false }
+        return sh(installedPath, ["max"], timeout: 3) == 0
+    }
+
+    @discardableResult
+    static func setPct(_ pct: Int) -> Bool {
+        guard isAuthorized() else { return false }
+        let clamped = min(100, max(0, pct))
+        if clamped >= 100 { return setMax() }
+        return sh(installedPath, ["pct", "\(clamped)"], timeout: 3) == 0
+    }
+
+    @discardableResult
+    static func setLowPowerMode(_ on: Bool) -> Bool {
+        guard isAuthorized() else { return false }
+        return sh(installedPath, ["lowpower", on ? "1" : "0"], timeout: 3) == 0
+    }
+
+    // MARK: - 硬件级 MSR 驱动（VoltageShift）
+
+    static func isMSRDriverInstalled() -> Bool {
+        var st1 = stat(), st2 = stat()
+        guard lstat(vsBinPath, &st1) == 0, lstat(vsKextPath, &st2) == 0 else { return false }
+        let ok1 = st1.st_uid == 0 && (st1.st_mode & (S_IWGRP | S_IWOTH)) == 0 && (st1.st_mode & S_IXUSR) != 0
+        let ok2 = st2.st_uid == 0 && (st2.st_mode & (S_IWGRP | S_IWOTH)) == 0
+        return ok1 && ok2
+    }
+
+    /// 从用户选择的目录（包含 voltageshift 与 VoltageShift.kext）安装到 root 受信任目录
+    static func installMSRDriver(fromDir dir: String, completion: @escaping (Bool, String) -> Void) {
+        let srcBin = (dir as NSString).appendingPathComponent("voltageshift")
+        let srcKext = (dir as NSString).appendingPathComponent("VoltageShift.kext")
+        guard FileManager.default.fileExists(atPath: srcBin),
+              FileManager.default.fileExists(atPath: srcKext) else {
+            DispatchQueue.main.async {
+                completion(false, "所选目录中未同时找到 voltageshift 和 VoltageShift.kext")
+            }
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let cmd = """
+            mkdir -p '\(installDir)' && \
+            rm -rf '\(vsBinPath)' '\(vsKextPath)' && \
+            cp '\(shellEscape(srcBin))' '\(vsBinPath)' && \
+            cp -R '\(shellEscape(srcKext))' '\(vsKextPath)' && \
+            chown -R root:wheel '\(vsBinPath)' '\(vsKextPath)' && \
+            chmod 755 '\(vsBinPath)' && \
+            chmod -R go-w '\(vsKextPath)'
+            """
+            let script = "do shell script \"\(esc(cmd))\" with administrator privileges"
+            let rc = sh("/usr/bin/osascript", ["-e", script], timeout: 60)
+            let ok = rc == 0 && isMSRDriverInstalled()
+            let msg = ok ? "MSR 硬件锁频驱动已安装" : (rc == -2 ? "安装超时" : "已取消或安装失败")
+            DispatchQueue.main.async { completion(ok, msg) }
+        }
+    }
+
+    static func removeMSRDriver(completion: @escaping (Bool, String) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = restoreMSR()
+            let cmd = "rm -rf '\(vsBinPath)' '\(vsKextPath)'"
+            let script = "do shell script \"\(esc(cmd))\" with administrator privileges"
+            let rc = sh("/usr/bin/osascript", ["-e", script], timeout: 60)
+            let ok = rc == 0 && !isMSRDriverInstalled()
+            let msg = ok ? "已移除 MSR 硬件驱动" : "取消或移除失败"
+            DispatchQueue.main.async { completion(ok, msg) }
+        }
+    }
+
+    @discardableResult
+    static func applyMSRLock(disableBDProchot: Bool, pl1: Int, pl2: Int, keepTurbo: Bool) -> Bool {
+        guard isAuthorized(), isMSRDriverInstalled() else { return false }
+        return sh(installedPath, [
+            "msr-lock",
+            disableBDProchot ? "1" : "0",
+            "\(pl1)",
+            "\(pl2)",
+            keepTurbo ? "1" : "0",
+        ], timeout: 15) == 0
+    }
+
+    @discardableResult
+    static func restoreMSR() -> Bool {
+        guard isAuthorized(), isMSRDriverInstalled() else { return false }
+        return sh(installedPath, ["msr-restore"], timeout: 5) == 0
+    }
+
+    private static func shellEscape(_ s: String) -> String {
+        s.replacingOccurrences(of: "'", with: "'\\''")
+    }
+}
+
+// MARK: - 控制状态（供 UI 展示）
+
+struct FanControlStatus: Equatable {
+    var enabled: Bool = false
+    var authorized: Bool = false
+    var active: Bool = false        // 当前是否正在由 MacMon 接管转速
+    var perfLocked: Bool = false    // 当前是否处于性能锁频（防降频）模式
+    var msrActive: Bool = false     // 当前是否正在执行硬件级 MSR 锁频
+    var msrSafePaused: Bool = false // 因触及安全温度红线而暂时退让功耗墙
+    var sleepPrevented: Bool = false
+    var targetPct: Int? = nil       // nil = 系统自动
+    var reason: String = "系统自动"
+}
+
+// MARK: - 自动风扇控制器 + 性能锁频（只在 tickQ 串行队列中使用）
+
+final class FanController {
+    private var tempActive = false
+    private var integralBoost: Double = 0
+    private var lastThrottleAt: Double = -1e9
+    private var lastAppliedPct: Int? = nil
+    private var testUntil: Double = -1e9
+    private var failCount = 0
+    private var backoffUntil: Double = -1e9
+    private var sleepAssertionID: IOPMAssertionID = 0
+    private var lowPowerDisabledByUs = false
+    private var lastLowPowerAttempt: Double = -1e9
+    private var wasPerfLocked = false
+    private var msrApplied = false
+    private var msrThermalPaused = false
+    private var lastMSRApply: Double = -1e9
+    private var msrFailCount = 0
+    private var msrBackoffUntil: Double = -1e9
+    private var lastStatus = FanControlStatus()
+
+    private func setSleepPrevent(_ on: Bool) {
+        if on {
+            guard sleepAssertionID == 0 else { return }
+            var id: IOPMAssertionID = 0
+            let res = IOPMAssertionCreateWithName(
+                kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
+                IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                "MacMon 性能锁频防降频" as CFString,
+                &id
+            )
+            if res == kIOReturnSuccess { sleepAssertionID = id }
+        } else if sleepAssertionID != 0 {
+            IOPMAssertionRelease(sleepAssertionID)
+            sleepAssertionID = 0
+        }
+    }
+
+    private func restoreLowPowerIfNeeded() -> Bool {
+        guard lowPowerDisabledByUs else { return false }
+        lowPowerDisabledByUs = false
+        return FanHelper.setLowPowerMode(true)
+    }
+
+    /// 手动测试：全速运行 seconds 秒，期间不被自动逻辑覆盖，到期自动交回
+    func startTestMax(seconds: Double = 6, log: (String) -> Void) -> Bool {
+        guard FanHelper.isAuthorized() else { return false }
+        failCount = 0
+        backoffUntil = -1e9
+        testUntil = monoNow() + seconds
+        lastAppliedPct = 100
+        let ok = FanHelper.setMax()
+        if ok { log("🌀 开始测试风扇全速（\(Int(seconds)) 秒后自动恢复）") }
+        return ok
+    }
+
+    /// 每轮采样调用一次，返回最新控制状态
+    func evaluate(cfg: FanConfig, perf: PerfLockConfig = PerfLockConfig(), thermal: ThermalSnap, paused: Bool, log: (String) -> Void) -> FanControlStatus {
+        let auth = FanHelper.isAuthorized()
+        let lockActive = perf.enabled && !paused
+        var st = FanControlStatus(enabled: cfg.enabled, authorized: auth, perfLocked: lockActive)
+
+        // —— 性能锁频的软件保护（防空闲休眠 + 自动关闭低电量模式），无风扇机型同样生效 ——
+        setSleepPrevent(lockActive && perf.preventSleep)
+        st.sleepPrevented = sleepAssertionID != 0
+        let now = monoNow()
+        if lockActive {
+            if !wasPerfLocked {
+                wasPerfLocked = true
+                log("⚡️ 性能锁频已开启（\(perf.mode.title)\(perf.msrEnabled ? " + 硬件 MSR" : "")）")
+            }
+            if perf.disableLowPower && thermal.lowPowerMode && auth && now - lastLowPowerAttempt > 15 {
+                lastLowPowerAttempt = now
+                if FanHelper.setLowPowerMode(false) {
+                    lowPowerDisabledByUs = true
+                    log("⚡️ 检测到低电量模式正在限频，已自动关闭低电量模式")
+                }
+            }
+
+            // —— 硬件级 MSR 防降频（BD PROCHOT + PL1/PL2 + Turbo；可选超温红线退让）——
+            if perf.msrEnabled && auth && isSIPKextAllowed() && FanHelper.isMSRDriverInstalled() {
+                if perf.msrSafePause, let temp = thermal.cpuTemp {
+                    if temp >= perf.msrSafeTemp {
+                        if !msrThermalPaused {
+                            msrThermalPaused = true
+                            log(String(format: "🌡 CPU 触及安全红线 %.0f°C，暂停功耗墙覆写并全速散热", temp))
+                        }
+                    } else if msrThermalPaused && temp <= perf.msrSafeTemp - 7 {
+                        msrThermalPaused = false
+                        log(String(format: "🌡 CPU 已回落至 %.0f°C，恢复硬件 MSR 防降频", temp))
+                    }
+                } else {
+                    msrThermalPaused = false
+                }
+                st.msrSafePaused = msrThermalPaused
+                let interval = thermal.isThrottling ? 2.5 : 12.0
+                if now >= msrBackoffUntil && (!msrApplied || now - lastMSRApply >= interval) {
+                    let pl1 = (!msrThermalPaused && perf.msrPowerLock) ? perf.msrPL1 : 0
+                    let pl2 = (!msrThermalPaused && perf.msrPowerLock) ? perf.msrPL2 : 0
+                    let ok = FanHelper.applyMSRLock(
+                        disableBDProchot: perf.msrDisableBDProchot,
+                        pl1: pl1,
+                        pl2: pl2,
+                        keepTurbo: perf.msrKeepTurbo
+                    )
+                    lastMSRApply = now
+                    if ok {
+                        msrFailCount = 0
+                        if !msrApplied {
+                            log("🔒 硬件级 MSR 锁频已生效（BD PROCHOT=\(perf.msrDisableBDProchot ? "关" : "保持")，PL=\(pl1 > 0 ? "\(pl1)/\(pl2)W" : "默认")）")
+                        }
+                        msrApplied = true
+                    } else {
+                        msrFailCount += 1
+                        if msrFailCount >= 3 {
+                            msrBackoffUntil = now + 45
+                            msrFailCount = 0
+                            log("⚠️ 硬件 MSR 写入连续失败（请确认在系统设置中允许了 VoltageShift.kext 并已重启），45 秒后重试")
+                        }
+                    }
+                }
+                st.msrActive = msrApplied
+            } else if msrApplied {
+                if FanHelper.restoreMSR() { log("🔓 已恢复硬件 BD PROCHOT 默认设置") }
+                msrApplied = false
+                msrThermalPaused = false
+            }
+        } else if wasPerfLocked {
+            wasPerfLocked = false
+            if msrApplied {
+                if FanHelper.restoreMSR() { log("🔓 已恢复硬件 BD PROCHOT 默认设置") }
+                msrApplied = false
+                msrThermalPaused = false
+            }
+            if restoreLowPowerIfNeeded() {
+                log("⚡️ 已恢复系统原有的低电量模式")
+            }
+            log("⚡️ 性能锁频已关闭")
+        }
+
+        guard thermal.hasFans else {
+            st.reason = lockActive ? (thermal.lowPowerMode ? "锁频中（需关闭低电量）" : "锁频保护中（无风扇）") : "无内置风扇"
+            lastStatus = st
+            return st
+        }
+
+        if now < testUntil && auth {
+            if !thermal.anyManual { _ = FanHelper.setMax() }
+            st.active = true
+            st.targetPct = 100
+            st.reason = "测试全速中（剩余 \(max(1, Int((testUntil - now).rounded()))) 秒）"
+            lastStatus = st
+            return st
+        }
+
+        // 关闭自动风扇且未开启锁频，或暂停监控时，立刻交回系统自动
+        guard (cfg.enabled || lockActive) && !paused else {
+            if lastAppliedPct != nil || (auth && thermal.anyManual) {
+                if FanHelper.setAuto() {
+                    log("🌀 \(paused ? "监控已暂停" : "已关闭自动风扇")，风扇恢复系统自动")
+                }
+            }
+            reset()
+            st.reason = paused ? "已暂停（系统自动）" : "系统自动"
+            lastStatus = st
+            return st
+        }
+
+        guard auth else {
+            reset(keepPerfState: lockActive)
+            st.reason = lockActive ? "锁频等待授权" : "等待授权"
+            lastStatus = st
+            return st
+        }
+
+        var tempPct: Int? = nil
+        var throttlePct: Int? = nil
+        var perfPct: Int? = nil
+        var triggerReason = ""
+
+        // 0) 性能防降频路线（passive 不强行接管风扇，交给系统自动或普通温控）
+        if lockActive {
+            if msrThermalPaused {
+                perfPct = 100
+                triggerReason = "红线全速散热"
+            } else {
+                switch perf.mode {
+                case .passive:
+                    break
+                case .max:
+                    perfPct = 100
+                    triggerReason = st.msrActive ? "防降频全速" : "锁扇全速"
+                case .precool:
+                    if thermal.isThrottling {
+                        perfPct = 100
+                        triggerReason = st.msrActive ? "MSR 防降频" : "防降频全速"
+                    } else if let temp = thermal.cpuTemp {
+                        let frac: Double
+                        if temp >= 75 {
+                            frac = 1.0
+                        } else if temp >= 65 {
+                            frac = 0.80 + (temp - 65.0) / 10.0 * 0.20
+                        } else if temp >= 55 {
+                            frac = 0.50 + (temp - 55.0) / 10.0 * 0.30
+                        } else if temp >= 50 {
+                            frac = 0.50
+                        } else {
+                            frac = 0.40
+                        }
+                        perfPct = Int((frac * 100).rounded())
+                        triggerReason = String(format: "%@ %.0f°C", st.msrActive ? "MSR 预冷" : "防降频预冷", temp)
+                    } else {
+                        perfPct = 75
+                        triggerReason = st.msrActive ? "MSR 预冷" : "防降频预冷"
+                    }
+                }
+            }
+        }
+
+        // 1) 保持温度路线（仅普通自动控扇开启时）
+        if cfg.enabled && (cfg.trigger == .temperature || cfg.trigger == .both), let temp = thermal.cpuTemp {
+            let stopTemp = cfg.targetTemp - cfg.hysteresis
+            if temp >= cfg.targetTemp || (tempActive && temp > stopTemp) {
+                tempActive = true
+                if cfg.speed == .max {
+                    tempPct = 100
+                } else {
+                    let over = max(0, temp - cfg.targetTemp)
+                    let base = cfg.minSpeedPct / 100.0
+                    // 超过目标温度 0~20°C 线性映射到 base~100%，叠加带防饱和（anti-windup）的柔和积分项
+                    let prop = min(1.0, over / 20.0) * (1.0 - base)
+                    if temp > cfg.targetTemp + 1.0 && base + prop + integralBoost < 1.0 {
+                        integralBoost = min(0.35, integralBoost + 0.025)
+                    } else if temp < cfg.targetTemp - 1.0 {
+                        integralBoost = max(0, integralBoost - 0.04)
+                    }
+                    let frac = min(1.0, max(base, base + prop + integralBoost))
+                    tempPct = Int((frac * 100).rounded())
+                }
+                triggerReason = String(format: "温控 %.0f°C", temp)
+            } else {
+                tempActive = false
+                integralBoost = 0
+            }
+        } else {
+            tempActive = false
+            integralBoost = 0
+        }
+
+        // 2) 降频启动路线（仅普通自动控扇开启时）
+        if cfg.enabled && (cfg.trigger == .throttle || cfg.trigger == .both) {
+            if thermal.isThrottling {
+                lastThrottleAt = now
+                if cfg.speed == .max {
+                    throttlePct = 100
+                } else {
+                    let limit = min(thermal.speedLimit, thermal.schedulerLimit)
+                    if thermal.thermalState == .critical || limit <= 70 {
+                        throttlePct = 100
+                    } else {
+                        // 根据限频幅度与当前温度平滑给到 65%–95%
+                        let limitSeverity = Double(max(0, 100 - limit)) / 30.0
+                        let tempSeverity = thermal.cpuTemp.map { max(0, ($0 - 70.0) / 25.0) } ?? 0.4
+                        let sev = min(1.0, max(limitSeverity, tempSeverity))
+                        let frac = 0.65 + sev * 0.30
+                        throttlePct = Int((frac * 100).rounded())
+                    }
+                }
+                triggerReason = thermal.speedLimit < 100 ? "降频限速 \(thermal.speedLimit)%" : "系统过热降频"
+            } else if now - lastThrottleAt < cfg.cooldownSec {
+                // 降频刚解除，持续吹风冷却几秒防止立刻再次降频
+                throttlePct = cfg.speed == .max ? 100 : max(Int(cfg.minSpeedPct), 60)
+                triggerReason = "降频后冷却"
+            }
+        }
+
+        // 合并路线：取最高转速需求（性能锁频优先标注）
+        var desiredPct: Int? = nil
+        if let a = tempPct { desiredPct = a }
+        if let b = throttlePct {
+            if desiredPct == nil || b >= desiredPct! {
+                desiredPct = b
+                triggerReason = thermal.isThrottling ? "过热降频" : "降频后冷却"
+            }
+        }
+        if let p = perfPct {
+            if desiredPct == nil || p >= desiredPct! {
+                desiredPct = p
+                if perf.mode == .max {
+                    triggerReason = "锁频全速"
+                } else if thermal.isThrottling {
+                    triggerReason = "锁频防降频"
+                } else if let temp = thermal.cpuTemp {
+                    triggerReason = String(format: "锁频预冷 %.0f°C", temp)
+                } else {
+                    triggerReason = "锁频预冷"
+                }
+            }
+        }
+
+        if let pct = desiredPct {
+            if now < backoffUntil {
+                st.active = false
+                st.targetPct = nil
+                st.reason = "风扇写入失败（稍后重试）"
+                lastStatus = st
+                return st
+            }
+            let needWrite = lastAppliedPct == nil
+                || abs(pct - lastAppliedPct!) >= 4
+                || (pct >= 100 && lastAppliedPct != 100)
+                || !thermal.anyManual
+            if needWrite {
+                let wasAuto = lastAppliedPct == nil
+                if FanHelper.setPct(pct) {
+                    failCount = 0
+                    lastAppliedPct = pct
+                    if wasAuto {
+                        log("🌀 自动风扇已启动（\(triggerReason) → \(pct >= 100 ? "拉满 100%" : "\(pct)%")）")
+                    }
+                } else {
+                    failCount += 1
+                    if failCount >= 3 {
+                        backoffUntil = now + 30
+                        failCount = 0
+                        log("⚠️ 风扇转速写入连续失败，暂停控制 30 秒后重试")
+                    }
+                }
+            }
+            let effective = lastAppliedPct ?? pct
+            st.active = lastAppliedPct != nil
+            st.targetPct = lastAppliedPct
+            st.reason = lastAppliedPct != nil
+                ? "\(triggerReason) · \(effective >= 100 ? "全速" : "\(effective)%")"
+                : "写入风扇转速失败"
+        } else {
+            if lastAppliedPct != nil || thermal.anyManual {
+                if FanHelper.setAuto() {
+                    log("🌀 温度/降频已回落，风扇恢复系统自动")
+                }
+            }
+            lastAppliedPct = nil
+            st.active = false
+            st.targetPct = nil
+            if lockActive && perf.mode == .passive {
+                st.reason = st.msrActive ? "防降频生效（风扇自动）" : "防降频中（风扇自动）"
+            } else {
+                switch cfg.trigger {
+                case .temperature:
+                    if let temp = thermal.cpuTemp {
+                        st.reason = String(format: "待命中（%.0f°C < 目标 %d°C）", temp, Int(cfg.targetTemp))
+                    } else {
+                        st.reason = "待命中（系统自动）"
+                    }
+                case .throttle:
+                    st.reason = "待命中（未降频）"
+                case .both:
+                    if let temp = thermal.cpuTemp {
+                        st.reason = String(format: "待命中（%.0f°C < %d°C，未降频）", temp, Int(cfg.targetTemp))
+                    } else {
+                        st.reason = "待命中（未降频）"
+                    }
+                }
+            }
+        }
+
+        lastStatus = st
+        return st
+    }
+
+    /// 手动一键恢复系统自动（或退出/休眠前调用）
+    func restoreAuto(log: ((String) -> Void)? = nil) {
+        let hadControl = lastAppliedPct != nil
+        if msrApplied {
+            if FanHelper.restoreMSR() {
+                log?("🔓 已恢复硬件 BD PROCHOT 默认设置")
+            }
+        }
+        setSleepPrevent(false)
+        if restoreLowPowerIfNeeded() {
+            log?("⚡️ 已恢复系统原有的低电量模式")
+        }
+        reset()
+        if FanHelper.isAuthorized() {
+            if FanHelper.setAuto(), hadControl {
+                log?("🌀 风扇已恢复系统自动控制")
+            }
+        }
+    }
+
+    private func reset(keepPerfState: Bool = false) {
+        tempActive = false
+        integralBoost = 0
+        lastThrottleAt = -1e9
+        lastAppliedPct = nil
+        testUntil = -1e9
+        failCount = 0
+        backoffUntil = -1e9
+        if !keepPerfState {
+            wasPerfLocked = false
+            msrApplied = false
+            msrThermalPaused = false
+            msrFailCount = 0
+            msrBackoffUntil = -1e9
+        }
+    }
+}

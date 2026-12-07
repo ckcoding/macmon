@@ -48,6 +48,8 @@ struct Snapshot {
     var apps: [AppUsage] = []
     var history = History()
     var thermal: ProcessInfo.ThermalState = .nominal
+    var thermalSnap = ThermalSnap()
+    var fanStatus = FanControlStatus()
     var me = SelfStats()
 
     var busy: Double { cpu.map { 100 - $0.idle } ?? 0 }
@@ -61,7 +63,10 @@ extension Snapshot {
     var health: (Health, String) {
         if let m = mem, m.pressure == .critical { return (.bad, "内存严重不足，系统正在卡顿") }
         if busy >= 90 { return (.bad, "CPU 满载") }
-        if thermal == .critical || thermal == .serious { return (.bad, "机器过热，正在降频") }
+        let realOverheat = fanStatus.msrActive
+            ? (thermal == .critical || (thermalSnap.cpuTemp ?? 0) >= 95)
+            : (thermal == .critical || thermal == .serious || thermalSnap.isThrottling)
+        if realOverheat { return (.bad, "机器过热，正在降频") }
         if let m = mem, m.pressure == .warning { return (.warn, "内存压力较大") }
         if busy >= 70 { return (.warn, "CPU 繁忙") }
         if let m = mem, m.swapTotal > 0, Double(m.swapUsed) / Double(m.swapTotal) > 0.8 { return (.warn, "Swap 偏高") }
@@ -124,11 +129,15 @@ final class Model: ObservableObject {
     @Published var snap = Snapshot()
     @Published var paused = false
     @Published var agentOn = false
+    @Published var fanAuthorized = false
+    @Published var sipKextAllowed = false
+    @Published var msrDriverInstalled = false
+    @Published var perfLockOn = false
     @Published private var iconTick = 0
 
     /// 由 AppDelegate 注入的动作
-    var terminate: (String, [pid_t]) -> Void = { _, _ in }
-    /// 正在结束中的应用/进程名（行内显示“正在结束…”）
+    var terminate: (String, String, [pid_t]) -> Void = { _, _, _ in }
+    /// 正在结束中的应用/进程 ID（行内显示“正在结束…”）
     @Published var killing: Set<String> = []
     /// 底部的轻提示（几秒后自动消失）
     @Published var toast: Toast?
@@ -148,8 +157,18 @@ final class Model: ObservableObject {
     }
     var openWindow: () -> Void = {}
     var openSettings: () -> Void = {}
+    var openFanSettings: () -> Void = {}
+    var refreshStatusBar: () -> Void = {}
     var togglePause: () -> Void = {}
+    var togglePerfLock: () -> Void = {}
     var toggleAgent: () -> Void = {}
+    var authorizeFan: () -> Void = {}
+    var revokeFan: () -> Void = {}
+    var restoreFanAuto: () -> Void = {}
+    var testFanMax: () -> Void = {}
+    var installMSRDriver: () -> Void = {}
+    var removeMSRDriver: () -> Void = {}
+    var openVoltageShiftDownload: () -> Void = {}
     var testNotify: () -> Void = {}
     var revealLog: () -> Void = {}
     var quit: () -> Void = {}
@@ -176,8 +195,14 @@ final class Model: ObservableObject {
                 let img = NSWorkspace.shared.icon(forFile: p)
                 img.size = NSSize(width: 32, height: 32)
                 DispatchQueue.main.async {
-                    self?.icons[p] = img
-                    self?.iconTick &+= 1
+                    guard let self = self else { return }
+                    if self.icons.count > 300 {
+                        self.icons.removeAll()
+                        self.loading.removeAll()
+                    }
+                    self.icons[p] = img
+                    self.loading.remove(p)
+                    self.iconTick &+= 1
                 }
             }
         }
@@ -492,6 +517,103 @@ func ioCard(_ s: Snapshot, tall: Bool = false) -> DualRateCard {
                  bLabel: "square.and.pencil", b: s.io.writeRate, bColor: .pink, bHist: s.history.ioW, tall: tall)
 }
 
+struct ThermalFanBar: View {
+    @ObservedObject var m: Model
+    @State private var hover = false
+
+    var body: some View {
+        let t = m.snap.thermalSnap
+        let fs = m.snap.fanStatus
+        if t.cpuTemp != nil || t.hasFans || t.isLimited || m.perfLockOn {
+            Card {
+                HStack(spacing: 8) {
+                    Button { m.openFanSettings() } label: {
+                        HStack(spacing: 8) {
+                            if let temp = t.cpuTemp {
+                                let tempColor = levelColor(temp, warn: 75, bad: 88, base: .primary)
+                                HStack(spacing: 4) {
+                                    Image(systemName: "thermometer.medium")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(temp >= 75 ? tempColor : .orange)
+                                    Text(String(format: "%.0f°C", temp))
+                                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                        .foregroundStyle(tempColor)
+                                        .monospacedDigit()
+                                }
+                                .help("CPU 温度")
+                            }
+                            if t.isThrottling {
+                                if fs.msrActive {
+                                    Text("已拦截降频")
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundStyle(.green)
+                                        .padding(.horizontal, 5).padding(.vertical, 1.5)
+                                        .background(Color.green.opacity(0.14), in: Capsule())
+                                        .help("系统请求限速 \(t.speedLimit)%，已由硬件 MSR 拦截保持满频")
+                                } else {
+                                    Text(t.speedLimit < 100 ? "降频 \(t.speedLimit)%" : "降频中")
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundStyle(.red)
+                                        .padding(.horizontal, 5).padding(.vertical, 1.5)
+                                        .background(Color.red.opacity(0.14), in: Capsule())
+                                }
+                            } else if t.lowPowerMode {
+                                Text("低电量")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(.orange)
+                                    .padding(.horizontal, 5).padding(.vertical, 1.5)
+                                    .background(Color.orange.opacity(0.14), in: Capsule())
+                            }
+                            if t.hasFans {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "fan")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(fs.active ? Color.accentColor : .secondary)
+                                    Text(fanRPMText(t.fans))
+                                        .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                                        .foregroundStyle(.primary)
+                                        .monospacedDigit()
+                                }
+                                .help(t.fans.map { String(format: "风扇 %d：%.0f / %.0f RPM（%d%%）", $0.index + 1, $0.currentRPM, $0.maxRPM, $0.pct) }.joined(separator: "\n"))
+                            }
+                            Spacer(minLength: 2)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                    .help("点击打开锁频与风扇设置")
+
+                    Button { m.togglePerfLock() } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: m.perfLockOn ? "bolt.fill" : "bolt")
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text(m.perfLockOn ? "防降频中" : "防降频")
+                                .font(.system(size: 10, weight: .medium))
+                        }
+                        .foregroundStyle(m.perfLockOn ? .white : .secondary)
+                        .padding(.horizontal, 7).padding(.vertical, 2.5)
+                        .background(m.perfLockOn ? Color.orange : Color.secondary.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                    .help(m.perfLockOn ? "点击关闭防降频" : "一键开启防降频（高温不降频，空闲照常省电）")
+                }
+            }
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(m.perfLockOn ? Color.orange.opacity(0.45) : (hover ? Color.accentColor.opacity(0.35) : .clear)))
+            .onHover { hover = $0 }
+        }
+    }
+
+    private func fanRPMText(_ fans: [FanInfo]) -> String {
+        if fans.count == 1 {
+            return String(format: "%.0f RPM", fans[0].currentRPM)
+        }
+        return fans.map { String(format: "%.0f", $0.currentRPM) }.joined(separator: " / ") + " RPM"
+    }
+}
+
 // MARK: - 存储
 
 struct VolumesView: View {
@@ -553,18 +675,27 @@ struct RowItem: Identifiable {
     let conns: Int
     let listens: Int
     let pids: [pid_t]
+    var isApp: Bool = true
 }
 
-func items(_ s: Snapshot, byApp: Bool, sort: SortKey, limit: Int) -> [RowItem] {
+func items(_ s: Snapshot, byApp: Bool, sort: SortKey, limit: Int, query: String = "") -> [RowItem] {
     var rows: [RowItem]
     if byApp {
         rows = s.apps.map { RowItem(id: $0.name, name: $0.name, path: $0.appPath, count: $0.pids.count,
                                     pid: $0.mainPid, pct: $0.pct, mem: $0.mem, disk: $0.diskRate,
-                                    conns: $0.conns, listens: $0.listens, pids: $0.pids) }
+                                    conns: $0.conns, listens: $0.listens, pids: $0.pids, isApp: true) }
     } else {
         rows = s.topCpu.map { RowItem(id: "\($0.p.pid)", name: $0.p.name, path: $0.p.appPath, count: 1,
                                       pid: $0.p.pid, pct: $0.pct, mem: $0.p.mem, disk: $0.diskRate,
-                                      conns: $0.conns, listens: $0.listens, pids: [$0.p.pid]) }
+                                      conns: $0.conns, listens: $0.listens, pids: [$0.p.pid], isApp: false) }
+    }
+    let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !q.isEmpty {
+        rows = rows.filter {
+            $0.name.localizedCaseInsensitiveContains(q)
+                || String($0.pid).contains(q)
+                || $0.pids.contains { String($0) == q }
+        }
     }
     switch sort {
     case .cpu: rows.sort { $0.pct > $1.pct }
@@ -599,7 +730,7 @@ struct AppRow: View {
                     .background(Color.secondary.opacity(0.12), in: Capsule())
             }
             Spacer(minLength: 6)
-            if m.killing.contains(r.name) {
+            if m.killing.contains(r.id) {
                 ProgressView().controlSize(.small).scaleEffect(0.8)
                 Text("正在结束…").font(.system(size: 11.5)).foregroundStyle(.secondary)
             } else if confirming {
@@ -611,7 +742,7 @@ struct AppRow: View {
                     .keyboardShortcut(.cancelAction)
                 Button("结束") {
                     confirming = false
-                    m.terminate(r.name, r.pids)
+                    m.terminate(r.id, r.name, r.pids)
                 }
                 .controlSize(.small)
                 .buttonStyle(.borderedProminent)
@@ -642,7 +773,7 @@ struct AppRow: View {
             .help("查看 \(r.name) 的网络连接")
             .disabled(!(hover || showConns))
             .popover(isPresented: $showConns, arrowEdge: .trailing) {
-                ConnectionsView(m: m, dns: m.dns, name: r.name, path: r.path, pids: r.pids)
+                ConnectionsView(m: m, dns: m.dns, name: r.name, path: r.path, pids: r.pids, appName: r.isApp ? r.name : nil)
             }
             Button { confirming = true } label: {
                 Image(systemName: "xmark.circle.fill").font(.system(size: 13))
@@ -792,6 +923,7 @@ struct PopoverView: View {
                 GridRow { CPUCard(s: s); MemCard(s: s) }
                 GridRow { netCard(s); ioCard(s) }
             }
+            ThermalFanBar(m: m)
             VolumesView(vols: s.volumes)
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
@@ -803,8 +935,14 @@ struct PopoverView: View {
                     .pickerStyle(.segmented).labelsHidden().frame(width: 200).controlSize(.small)
                 }
                 Card {
+                    let rows = items(s, byApp: true, sort: sort, limit: 6)
                     VStack(spacing: 0) {
-                        ForEach(items(s, byApp: true, sort: sort, limit: 6)) { AppRow(m: m, r: $0, sort: sort) }
+                        if rows.isEmpty {
+                            Text("正在采集数据…").font(.system(size: 11.5)).foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity).padding(.vertical, 14)
+                        } else {
+                            ForEach(rows) { AppRow(m: m, r: $0, sort: sort) }
+                        }
                     }
                     .padding(-6)
                 }
@@ -823,30 +961,48 @@ struct DashboardView: View {
     @ObservedObject var m: Model
     @AppStorage("dashSort") private var sortRaw = SortKey.cpu.rawValue
     @AppStorage("dashByApp") private var byApp = true
+    @State private var query = ""
 
     var body: some View {
         let s = m.snap
         let sort = SortKey(rawValue: sortRaw) ?? .cpu
+        let rows = items(s, byApp: byApp, sort: sort, limit: query.isEmpty ? 40 : 100, query: query)
         VStack(alignment: .leading, spacing: 14) {
             HeaderView(s: s, paused: m.paused)
             Grid(horizontalSpacing: 12, verticalSpacing: 12) {
                 GridRow { CPUCard(s: s, tall: true); MemCard(s: s, tall: true) }
                 GridRow { netCard(s, tall: true); ioCard(s, tall: true) }
             }
+            ThermalFanBar(m: m)
             HStack(alignment: .top, spacing: 12) {
                 VolumesView(vols: s.volumes).frame(width: 300)
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack {
+                    HStack(spacing: 8) {
                         Picker("", selection: $byApp) {
                             Text("应用").tag(true)
                             Text("进程").tag(false)
                         }
                         .pickerStyle(.segmented).labelsHidden().frame(width: 110).controlSize(.small)
+                        HStack(spacing: 4) {
+                            Image(systemName: "magnifyingglass").font(.system(size: 10.5)).foregroundStyle(.secondary)
+                            TextField("搜索名称或 PID", text: $query)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 11.5))
+                            if !query.isEmpty {
+                                Button { query = "" } label: {
+                                    Image(systemName: "xmark.circle.fill").font(.system(size: 11)).foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 7).padding(.vertical, 3.5)
+                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .frame(maxWidth: 180)
                         Spacer()
                         Picker("", selection: $sortRaw) {
                             ForEach(SortKey.allCases) { Text("按\($0.rawValue)").tag($0.rawValue) }
                         }
-                        .pickerStyle(.segmented).labelsHidden().frame(width: 250).controlSize(.small)
+                        .pickerStyle(.segmented).labelsHidden().frame(width: 240).controlSize(.small)
                     }
                     Card {
                         VStack(spacing: 0) {
@@ -865,9 +1021,15 @@ struct DashboardView: View {
                             .padding(.horizontal, 8).padding(.bottom, 4)
                             Divider().opacity(0.5)
                             ScrollView {
-                                LazyVStack(spacing: 0) {
-                                    ForEach(items(s, byApp: byApp, sort: sort, limit: 40)) {
-                                        AppRow(m: m, r: $0, sort: sort, wide: true)
+                                if rows.isEmpty {
+                                    Text(query.isEmpty ? "正在采集数据…" : "没有匹配的\(byApp ? "应用" : "进程")")
+                                        .font(.system(size: 12)).foregroundStyle(.secondary)
+                                        .frame(maxWidth: .infinity).padding(.vertical, 28)
+                                } else {
+                                    LazyVStack(spacing: 0) {
+                                        ForEach(rows) {
+                                            AppRow(m: m, r: $0, sort: sort, wide: true)
+                                        }
                                     }
                                 }
                             }
@@ -933,9 +1095,11 @@ struct AlertSettingsView: View {
     @AppStorage(K.mem) private var mem = 92.0
     @AppStorage(K.availMB) private var avail = 200.0
     @AppStorage(K.swapGrowMB) private var swap = 512.0
+    @AppStorage(K.diskMinGB) private var diskMinGB = 10.0
     @AppStorage(K.procCpu) private var procCpu = 60.0
     @AppStorage(K.appCpu) private var appCpu = 100.0
     @AppStorage(K.appSustainSec) private var appSec = 60.0
+    @AppStorage(K.appMemPct) private var appMemPct = 30.0
     @AppStorage(K.appConn) private var appConn = 500.0
 
     var body: some View {
@@ -946,6 +1110,7 @@ struct AlertSettingsView: View {
                 NumberRow(label: "内存占用超过", value: $mem, unit: "%")
                 NumberRow(label: "或可用内存低于", value: $avail, unit: "MB")
                 NumberRow(label: "Swap 3 秒内增长超过", value: $swap, unit: "MB")
+                NumberRow(label: "系统盘剩余低于", value: $diskMinGB, unit: "GB")
             } header: { Text("整机") } footer: {
                 SectionNote("内存占用只有在系统同时出现内存压力时才提醒——macOS 本来就会把空闲内存用作缓存。")
             }
@@ -953,9 +1118,18 @@ struct AlertSettingsView: View {
                 NumberRow(label: "应用合计 CPU 超过", value: $appCpu, unit: "%")
                 NumberRow(label: "并持续", value: $appSec, unit: "秒")
                 NumberRow(label: "单个进程 CPU 超过", value: $procCpu, unit: "%")
+                NumberRow(label: "应用合计内存超过物理内存", value: $appMemPct, unit: "%")
                 NumberRow(label: "应用网络连接超过", value: $appConn, unit: "个")
             } header: { Text("应用") } footer: {
                 SectionNote("「应用合计」把一个应用的全部 Helper 进程加在一起算，100% = 吃满 1 个核。单个进程需持续 3 分钟才提醒。")
+            }
+            Section {
+                LabeledContent("") {
+                    Button("恢复默认阈值") {
+                        cpu = 85; cpuSec = 30; mem = 92; avail = 200; swap = 512; diskMinGB = 10
+                        procCpu = 60; appCpu = 100; appSec = 60; appMemPct = 30; appConn = 500
+                    }
+                }
             }
         }
         .formStyle(.grouped)
@@ -1089,6 +1263,254 @@ struct NotifySettingsView: View {
     }
 }
 
+struct FanSettingsView: View {
+    @ObservedObject var m: Model
+    @AppStorage(FC.enabled) private var enabled = false
+    @AppStorage(FC.trigger) private var triggerRaw = FanTriggerMode.both.rawValue
+    @AppStorage(FC.speed) private var speedRaw = FanSpeedMode.auto.rawValue
+    @AppStorage(FC.targetTemp) private var targetTemp = 70.0
+    @AppStorage(FC.hysteresis) private var hysteresis = 5.0
+    @AppStorage(FC.minSpeedPct) private var minSpeedPct = 35.0
+    @AppStorage(FC.cooldownSec) private var cooldownSec = 20.0
+    @AppStorage(PL.mode) private var perfModeRaw = PerfLockMode.passive.rawValue
+    @AppStorage(PL.preventSleep) private var perfPreventSleep = true
+    @AppStorage(PL.disableLowPower) private var perfDisableLowPower = true
+    @AppStorage(PL.msrEnabled) private var msrEnabled = false
+    @AppStorage(PL.msrDisableBDProchot) private var msrDisableBD = true
+    @AppStorage(PL.msrPowerLock) private var msrPowerLock = true
+    @AppStorage(PL.msrPL1) private var msrPL1 = 28.0
+    @AppStorage(PL.msrPL2) private var msrPL2 = 45.0
+    @AppStorage(PL.msrKeepTurbo) private var msrKeepTurbo = true
+    @AppStorage(PL.msrSafePause) private var msrSafePause = false
+    @AppStorage(PL.msrSafeTemp) private var msrSafeTemp = 95.0
+
+    private var trigger: FanTriggerMode { FanTriggerMode(rawValue: triggerRaw) ?? .both }
+    private var speed: FanSpeedMode { FanSpeedMode(rawValue: speedRaw) ?? .auto }
+    private var perfMode: PerfLockMode { PerfLockMode(rawValue: perfModeRaw) ?? .passive }
+
+    var body: some View {
+        let t = m.snap.thermalSnap
+        let fs = m.snap.fanStatus
+
+        Form {
+            Section {
+                LabeledContent("CPU 温度") {
+                    HStack(spacing: 6) {
+                        if let temp = t.cpuTemp {
+                            Text(String(format: "%.1f °C", temp))
+                                .monospacedDigit()
+                                .foregroundStyle(levelColor(temp, warn: 75, bad: 88, base: .primary))
+                        } else {
+                            Text("暂未读取到").foregroundStyle(.secondary)
+                        }
+                        if t.isThrottling {
+                            if fs.msrActive {
+                                Text("已拦截系统限频（原请求 \(t.speedLimit)%）")
+                                    .font(.caption).foregroundStyle(.green)
+                            } else {
+                                Text(t.speedLimit < 100 ? "降频 \(t.speedLimit)%" : "过热降频")
+                                    .font(.caption).foregroundStyle(.red)
+                            }
+                        }
+                    }
+                }
+                LabeledContent("频率状态") {
+                    HStack(spacing: 6) {
+                        let statusText: String = {
+                            if t.isThrottling && fs.msrActive {
+                                return "硬件防降频生效（已拦截 \(min(t.speedLimit, t.schedulerLimit))% 限频）"
+                            } else if t.isThrottling {
+                                return "限频 \(min(t.speedLimit, t.schedulerLimit))%"
+                            } else if t.lowPowerMode {
+                                return "低电量限频中"
+                            } else if let ghz = t.baseFreqGHz {
+                                return String(format: "满血 100%%（标称 %.2f GHz）", ghz)
+                            } else {
+                                return "满血 100%"
+                            }
+                        }()
+                        Text(statusText)
+                            .monospacedDigit()
+                            .foregroundStyle((t.isThrottling && !fs.msrActive) ? .red : (t.lowPowerMode ? .orange : .green))
+                    }
+                }
+                if t.hasFans {
+                    ForEach(t.fans, id: \.index) { f in
+                        LabeledContent(t.fans.count > 1 ? "风扇 \(f.index + 1)" : "风扇转速") {
+                            Text(String(format: "%.0f / %.0f RPM（%d%%%@）",
+                                        f.currentRPM, f.maxRPM, f.pct, f.manual ? " · 接管中" : ""))
+                                .monospacedDigit().foregroundStyle(.secondary)
+                        }
+                    }
+                    LabeledContent("当前状态") {
+                        HStack(spacing: 8) {
+                            Text(fs.reason)
+                                .foregroundStyle(fs.perfLocked ? .orange : (fs.active ? Color.accentColor : .secondary))
+                            if m.fanAuthorized {
+                                Button("测试全速 6 秒") { m.testFanMax() }
+                                    .controlSize(.small)
+                            }
+                            if fs.active || t.anyManual || m.perfLockOn {
+                                Button("恢复自动") { m.restoreFanAuto() }
+                                    .controlSize(.small)
+                            }
+                        }
+                    }
+                } else {
+                    Text("当前设备未检测到内置风扇（如无风扇 MacBook Air），仅展示温度与降频状态。")
+                        .foregroundStyle(.secondary)
+                }
+            } header: { Text("实时散热与频率") }
+
+            Section {
+                Toggle(isOn: Binding(get: { m.perfLockOn }, set: { _ in m.togglePerfLock() })) {
+                    Text("开启防降频（高温不降频）")
+                    Text("空闲照常降频省电；高温/高负载时阻止系统强制降频")
+                }
+                if t.hasFans {
+                    Picker("风扇策略", selection: $perfModeRaw) {
+                        ForEach(PerfLockMode.allCases) { Text($0.title).tag($0.rawValue) }
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(!m.perfLockOn)
+                }
+                Toggle("自动关闭低电量模式", isOn: $perfDisableLowPower)
+                    .disabled(!m.perfLockOn)
+                Toggle("防止系统空闲休眠", isOn: $perfPreventSleep)
+                    .disabled(!m.perfLockOn)
+            } header: { Text("防降频模式") } footer: {
+                SectionNote("\(perfMode.summary)。关闭防降频、暂停监控、休眠或退出 MacMon 时会自动恢复原设置。")
+            }
+
+            Section {
+                LabeledContent("SIP 状态") {
+                    Label(m.sipKextAllowed ? "已允许内核扩展（可用）" : "SIP 已开启（需先关闭）",
+                          systemImage: m.sipKextAllowed ? "checkmark.circle.fill" : "lock.shield")
+                        .foregroundStyle(m.sipKextAllowed ? .green : .orange)
+                }
+                LabeledContent("MSR 驱动（VoltageShift）") {
+                    HStack(spacing: 8) {
+                        Label(m.msrDriverInstalled ? "已安装" : "未安装",
+                              systemImage: m.msrDriverInstalled ? "checkmark.shield.fill" : "exclamationmark.triangle")
+                            .foregroundStyle(m.msrDriverInstalled ? .green : .secondary)
+                        if m.msrDriverInstalled {
+                            Button("移除", role: .destructive) { m.removeMSRDriver() }
+                                .controlSize(.small)
+                        } else {
+                            Button("下载") { m.openVoltageShiftDownload() }
+                                .controlSize(.small)
+                            Button("选择目录安装…") { m.installMSRDriver() }
+                                .controlSize(.small)
+                                .buttonStyle(.borderedProminent)
+                        }
+                    }
+                }
+                let msrReady = m.perfLockOn && m.fanAuthorized && m.sipKextAllowed && m.msrDriverInstalled
+                Toggle(isOn: $msrEnabled) {
+                    Text("启用硬件级 MSR 锁频")
+                    Text("每 15 秒及降频瞬间自动重刷，防止系统/SMC 覆盖")
+                }
+                .disabled(!msrReady)
+                Toggle(isOn: $msrDisableBD) {
+                    Text("解除 BD PROCHOT 锁频（MSR 0x1FC）")
+                    Text("消除 VRM/雷电口触发的 26%（800MHz）锁死，保留 CPU 内部 100°C 过热保护")
+                }
+                .disabled(!msrReady || !msrEnabled)
+                Toggle("锁定功耗墙 PL1 / PL2", isOn: $msrPowerLock)
+                    .disabled(!msrReady || !msrEnabled)
+                if msrPowerLock {
+                    NumberRow(label: "持续功耗墙 PL1", value: $msrPL1, unit: "W")
+                        .disabled(!msrReady || !msrEnabled)
+                    NumberRow(label: "短时加速墙 PL2", value: $msrPL2, unit: "W")
+                        .disabled(!msrReady || !msrEnabled)
+                }
+                Toggle("强制保持 Turbo Boost 开启", isOn: $msrKeepTurbo)
+                    .disabled(!msrReady || !msrEnabled)
+                Toggle("超温时自动退让功耗墙", isOn: $msrSafePause)
+                    .disabled(!msrReady || !msrEnabled)
+                if msrSafePause {
+                    LabeledContent("退让温度红线") {
+                        HStack(spacing: 6) {
+                            Text("\(Int(msrSafeTemp)) °C").monospacedDigit().frame(width: 48, alignment: .trailing)
+                            Stepper("", value: $msrSafeTemp, in: 85...98, step: 1).labelsHidden()
+                        }
+                    }
+                    .disabled(!msrReady || !msrEnabled)
+                }
+            } header: { Text("硬件级 MSR 防降频（Intel · 需关闭 SIP）") } footer: {
+                SectionNote("关闭「超温时自动退让功耗墙」后，即使温度升高也不会主动撤销 PL1/PL2 锁定（芯片自身约 100°C 底层硬件保护仍始终有效）。空闲时 CPU 仍正常降频省电。")
+            }
+
+            Section {
+                Toggle(isOn: $enabled) {
+                    Text("开启自动风扇控制")
+                    Text("满足条件时自动提速散热，恢复后交回系统自动")
+                }
+                .disabled(!t.hasFans)
+
+                Picker("触发条件", selection: $triggerRaw) {
+                    ForEach(FanTriggerMode.allCases) { Text($0.title).tag($0.rawValue) }
+                }
+                .pickerStyle(.segmented)
+                .disabled(!enabled || !t.hasFans)
+
+                Picker("速率策略", selection: $speedRaw) {
+                    ForEach(FanSpeedMode.allCases) { Text($0.title).tag($0.rawValue) }
+                }
+                .pickerStyle(.segmented)
+                .disabled(!enabled || !t.hasFans)
+            } header: { Text("控制策略") } footer: {
+                SectionNote("\(trigger.summary)。\(speed.summary)。")
+            }
+
+            Section {
+                if trigger == .temperature || trigger == .both {
+                    LabeledContent("目标温度（超过即启动）") {
+                        HStack(spacing: 6) {
+                            Text("\(Int(targetTemp)) °C").monospacedDigit().frame(width: 48, alignment: .trailing)
+                            Stepper("", value: $targetTemp, in: 45...95, step: 1).labelsHidden()
+                        }
+                    }
+                    LabeledContent("回落温差（低于后恢复自动）") {
+                        HStack(spacing: 6) {
+                            Text("\(Int(hysteresis)) °C").monospacedDigit().frame(width: 48, alignment: .trailing)
+                            Stepper("", value: $hysteresis, in: 2...15, step: 1).labelsHidden()
+                        }
+                    }
+                }
+                if speed == .auto {
+                    NumberRow(label: "自动起步转速占比", value: $minSpeedPct, unit: "%")
+                }
+                if trigger == .throttle || trigger == .both {
+                    NumberRow(label: "降频解除后继续冷却", value: $cooldownSec, unit: "秒")
+                }
+            } header: { Text("参数") } footer: {
+                SectionNote("保持温度模式：温度 ≥ \(Int(targetTemp))°C 启动，降至 \(Int(max(30, targetTemp - hysteresis)))°C 以下交回系统自动；速率自动模式会按温差平滑加减速，避免忽快忽慢。")
+            }
+            .disabled(!enabled || !t.hasFans)
+
+            Section {
+                LabeledContent("控制权限") {
+                    HStack(spacing: 8) {
+                        Label(m.fanAuthorized ? "已授权" : "未授权",
+                              systemImage: m.fanAuthorized ? "checkmark.shield.fill" : "exclamationmark.shield")
+                            .foregroundStyle(m.fanAuthorized ? .green : .orange)
+                        if m.fanAuthorized {
+                            Button("撤销授权", role: .destructive) { m.revokeFan() }
+                        } else {
+                            Button("授权风扇控制") { m.authorizeFan() }
+                                .buttonStyle(.borderedProminent)
+                        }
+                    }
+                }
+            } header: { Text("系统权限") } footer: {
+                SectionNote("读取温度与转速无需权限；调节风扇转速需要一次管理员密码安装极简助手（macmon-fan），仅操作风扇 SMC 键且严格限制在硬件安全转速内。退出、休眠或暂停监控时会自动恢复系统控制。")
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
 struct AutoKillSettingsView: View {
     @ObservedObject var m: Model
     @AppStorage(AK.on) private var on = false
@@ -1163,6 +1585,8 @@ struct AutoKillSettingsView: View {
 
 struct GeneralSettingsView: View {
     @ObservedObject var m: Model
+    @AppStorage(K.showTempInMenuBar) private var showTemp = false
+
     var body: some View {
         Form {
             Section {
@@ -1174,6 +1598,11 @@ struct GeneralSettingsView: View {
                     Text("暂停监控")
                     Text("暂停期间不提醒、不自动处理，仍显示数据")
                 }
+                Toggle(isOn: $showTemp) {
+                    Text("菜单栏显示 CPU 温度")
+                    Text("在 CPU% 与内存% 右侧显示实时温度（如 54°）")
+                }
+                .onChange(of: showTemp) { _, _ in m.refreshStatusBar() }
             } header: { Text("运行") }
             Section {
                 LabeledContent("报警日志") {
@@ -1214,15 +1643,24 @@ struct ConnectionsView: View {
     let name: String
     let path: String?
     let pids: [pid_t]
+    let appName: String?
     @State private var conns: [Conn] = []
     @State private var loaded = false
+    @State private var copied = false
     var scrolls = true
 
-    init(m: Model, dns: HostResolver, name: String, path: String?, pids: [pid_t], initial: [Conn]? = nil) {
-        self.m = m; self.dns = dns; self.name = name; self.path = path; self.pids = pids
+    init(m: Model, dns: HostResolver, name: String, path: String?, pids: [pid_t], appName: String? = nil, initial: [Conn]? = nil) {
+        self.m = m; self.dns = dns; self.name = name; self.path = path; self.pids = pids; self.appName = appName
         scrolls = initial == nil
         _conns = State(initialValue: initial ?? [])
         _loaded = State(initialValue: initial != nil)
+    }
+
+    private var currentPids: [pid_t] {
+        if let appName = appName, let live = m.snap.apps.first(where: { $0.name == appName })?.pids, !live.isEmpty {
+            return live
+        }
+        return pids
     }
 
     var body: some View {
@@ -1244,6 +1682,16 @@ struct ConnectionsView: View {
                         .font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit()
                 }
                 Spacer()
+                if loaded && (!groups.isEmpty || !listens.isEmpty) {
+                    Button {
+                        copySummary(groups: groups, listens: listens)
+                    } label: {
+                        Label(copied ? "已复制" : "复制", systemImage: copied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 10.5))
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+                }
             }
             if viaProxy {
                 Label("经代理（TUN 虚拟 IP 198.18.x.x），真实域名只有代理软件知道", systemImage: "arrow.triangle.branch")
@@ -1270,14 +1718,31 @@ struct ConnectionsView: View {
         .padding(14)
         .frame(width: 440)
         .task {
-            // 打开期间每 3 秒刷新；关闭弹窗即停止
+            // 打开期间每 3 秒刷新（动态取应用最新 PID 列表）；关闭弹窗即停止
             while !Task.isCancelled {
-                let r = await m.loadConns(pids)
+                let r = await m.loadConns(currentPids)
                 conns = r
                 loaded = true
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
             }
         }
+    }
+
+    private func copySummary(groups: [ConnGroup], listens: [Conn]) {
+        var lines = ["\(name) 网络连接（\(isoNow())）："]
+        for g in groups {
+            let h = HostResolver.isProxyFakeIP(g.remote) ? nil : dns.host(g.remote)
+            let target = h.map { "\($0) (\(g.remote))" } ?? g.remote
+            lines.append("  \(g.proto) \(target):\(g.port) ×\(g.count) [\(g.state)]")
+        }
+        for c in listens {
+            let addr = c.local.isEmpty ? "*" : c.local
+            lines.append("  LISTEN \(c.proto) \(addr):\(c.lport)")
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
+        copied = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copied = false }
     }
 
     private func section<C: View>(_ t: String, @ViewBuilder _ c: () -> C) -> some View {

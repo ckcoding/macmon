@@ -45,7 +45,7 @@ final class Atomic<T> {
 /// 立即重启：守护模式下直接非零退出让 launchd 拉起；否则先拉起新实例再退出。
 func restartSelf(reason: String) -> Never {
     try? FileManager.default.createDirectory(atPath: macmonDir, withIntermediateDirectories: true)
-    try? "\(iso.string(from: Date()))  \(reason)".write(toFile: restartMarker, atomically: true, encoding: .utf8)
+    try? "\(isoNow())  \(reason)".write(toFile: restartMarker, atomically: true, encoding: .utf8)
     if !underAgent {
         var pid: pid_t = 0
         let bundlePath = Bundle.main.bundlePath
@@ -176,9 +176,12 @@ enum K {
     static let procCpu = "procCpuThreshold"
     static let appCpu = "appCpuThreshold"
     static let appSustainSec = "appSustainSec"
+    static let appMemPct = "appMemPct"
     static let appConn = "appConnThreshold"
+    static let diskMinGB = "diskMinGB"
     static let cooldownMin = "cooldownMin"
     static let soundOn = "soundOn"
+    static let showTempInMenuBar = "showTempInMenuBar"
     static let welcomed = "welcomed"
 }
 
@@ -199,7 +202,9 @@ extension Config {
         c.procCpuThreshold = num(K.procCpu, 60)
         c.appCpuThreshold = num(K.appCpu, 100)
         c.appSustainSec = num(K.appSustainSec, 60)
+        c.appMemFraction = min(0.95, max(0.05, num(K.appMemPct, 30) / 100.0))
         c.appConnThreshold = num(K.appConn, 500)
+        c.diskMinGB = num(K.diskMinGB, 10)
         c.cooldown = num(K.cooldownMin, 10) * 60
         let soundOn = d.object(forKey: K.soundOn) == nil ? true : d.bool(forKey: K.soundOn)
         c.sound = soundOn ? "Glass" : "off"
@@ -215,6 +220,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     let cpuS = CPUSampler()
     let netS = NetSampler()
     let ioS = DiskIOSampler()
+    let smc = SMCClient()
+    let fanController = FanController()
     var engine: Engine!
     var history = History()
     var volumes: [Volume] = []
@@ -302,6 +309,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
 
         startTick()
         startPressureSource()
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.tickQ.sync {
+                self?.fanController.restoreAuto { self?.logger.write($0) }
+            }
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.tickQ.async {
+                guard let self = self else { return }
+                self.engine.resetTransientState()
+                self.prevSelfCPU = selfCPUSeconds()
+                self.prevSelfWall = monoNow()
+                self.tickN = 0   // 下次 tick 立刻刷新磁盘卷列表
+            }
+        }
         DispatchQueue.global(qos: .utility).async { [weak self] in self?.disableCLIAgentIfNeeded() }
 
         if !underAgent && !launchedAsRestart {
@@ -309,16 +332,133 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         }
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        tickQ.sync {
+            fanController.restoreAuto { self.logger?.write($0) }
+        }
+        logger?.flush()
+    }
+
     private func wireModel() {
         model.agentOn = agentInstalled()
-        model.terminate = { [weak self] name, pids in self?.performKill(name: name, pids: pids) }
+        model.fanAuthorized = FanHelper.isAuthorized()
+        model.sipKextAllowed = isSIPKextAllowed()
+        model.msrDriverInstalled = FanHelper.isMSRDriverInstalled()
+        model.perfLockOn = UserDefaults.standard.bool(forKey: PL.enabled)
+        model.installMSRDriver = { [weak self] in
+            guard let self = self else { return }
+            let panel = NSOpenPanel()
+            panel.canChooseFiles = false
+            panel.canChooseDirectories = true
+            panel.allowsMultipleSelection = false
+            panel.prompt = "安装驱动"
+            panel.message = "请选择包含 voltageshift 与 VoltageShift.kext 的文件夹"
+            NSApp.activate(ignoringOtherApps: true)
+            guard panel.runModal() == .OK, let dir = panel.url?.path else { return }
+            FanHelper.installMSRDriver(fromDir: dir) { ok, msg in
+                self.model.msrDriverInstalled = FanHelper.isMSRDriverInstalled()
+                self.logger.write("🔒 \(msg)")
+                self.model.showToast(msg, ok: ok)
+            }
+        }
+        model.removeMSRDriver = { [weak self] in
+            guard let self = self else { return }
+            UserDefaults.standard.set(false, forKey: PL.msrEnabled)
+            FanHelper.removeMSRDriver { ok, msg in
+                self.model.msrDriverInstalled = FanHelper.isMSRDriverInstalled()
+                self.logger.write("🔒 \(msg)")
+                self.model.showToast(msg, ok: ok)
+            }
+        }
+        model.openVoltageShiftDownload = {
+            if let u = URL(string: "https://github.com/sicreative/VoltageShift") {
+                NSWorkspace.shared.open(u)
+            }
+        }
+        model.togglePerfLock = { [weak self] in
+            guard let self = self else { return }
+            let next = !UserDefaults.standard.bool(forKey: PL.enabled)
+            UserDefaults.standard.set(next, forKey: PL.enabled)
+            self.model.perfLockOn = next
+            self.tickQ.async {
+                let thermal = self.smc.sampleThermal()
+                let st = self.fanController.evaluate(cfg: FanConfig.load(), perf: PerfLockConfig.load(),
+                                                     thermal: thermal, paused: self.paused.value) { self.logger.write($0) }
+                DispatchQueue.main.async {
+                    self.latest.thermalSnap = thermal
+                    self.latest.fanStatus = st
+                    if self.uiVisible { self.model.snap = self.latest }
+                    if next {
+                        if thermal.hasFans && !FanHelper.isAuthorized() {
+                            self.model.showToast("已开启性能锁频；授权风扇控制后可自动预冷散热", ok: true)
+                        } else {
+                            self.model.showToast("已开启性能锁频（\(PerfLockConfig.load().mode.title)）", ok: true)
+                        }
+                    } else {
+                        self.model.showToast("已关闭性能锁频，恢复正常控制", ok: true)
+                    }
+                }
+            }
+        }
+        model.authorizeFan = { [weak self] in
+            FanHelper.authorize { ok, msg in
+                guard let self = self else { return }
+                self.model.fanAuthorized = FanHelper.isAuthorized()
+                self.logger.write("🌀 \(msg)")
+                self.model.showToast(msg, ok: ok)
+            }
+        }
+        model.revokeFan = { [weak self] in
+            UserDefaults.standard.set(false, forKey: FC.enabled)
+            UserDefaults.standard.set(false, forKey: PL.enabled)
+            self?.model.perfLockOn = false
+            FanHelper.revoke { ok, msg in
+                guard let self = self else { return }
+                self.model.fanAuthorized = FanHelper.isAuthorized()
+                self.logger.write("🌀 \(msg)")
+                self.model.showToast(msg, ok: ok)
+            }
+        }
+        model.restoreFanAuto = { [weak self] in
+            guard let self = self else { return }
+            UserDefaults.standard.set(false, forKey: FC.enabled)
+            UserDefaults.standard.set(false, forKey: PL.enabled)
+            self.model.perfLockOn = false
+            self.tickQ.async {
+                self.fanController.restoreAuto { self.logger.write($0) }
+                DispatchQueue.main.async {
+                    self.model.showToast("已关闭控扇与锁频并恢复系统自动", ok: true)
+                }
+            }
+        }
+        model.testFanMax = { [weak self] in
+            guard let self = self else { return }
+            self.tickQ.async {
+                let ok = self.fanController.startTestMax(seconds: 6) { self.logger.write($0) }
+                DispatchQueue.main.async {
+                    self.model.showToast(ok ? "正在测试全速 6 秒，之后自动恢复" : "请先点击「授权风扇控制」", ok: ok)
+                }
+            }
+        }
+        model.terminate = { [weak self] id, name, pids in self?.performKill(id: id, name: name, pids: pids) }
         model.openWindow = { [weak self] in self?.showDashboard() }
         model.openSettings = { [weak self] in self?.showSettings() }
+        model.openFanSettings = { [weak self] in self?.showSettings(tab: 2) }
+        model.refreshStatusBar = { [weak self] in
+            guard let self = self else { return }
+            self.lastTitle = ""
+            self.updateStatusTitle(self.latest)
+        }
         model.togglePause = { [weak self] in
             guard let self = self else { return }
             self.paused.value.toggle()
             self.model.paused = self.paused.value
             self.logger.write(self.paused.value ? "⏸ 监控已暂停" : "▶️ 监控已恢复")
+            if self.paused.value {
+                self.tickQ.async {
+                    self.fanController.restoreAuto { self.logger.write($0) }
+                }
+            }
             self.lastTitle = ""
             self.updateStatusTitle(self.latest)
         }
@@ -406,17 +546,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     private func tick() {
         let t0 = monoNow()
         engine.cfg = Config.load(.standard)
-        let wall = Date()
         let cpu = cpuS.sample()
         let mem = memSample()
         let procs = sampleProcs()
         let conns = connCounts(procs.map { $0.pid })   // ~0.6ms：只读内核套接字表
-        let top = engine.procCPUs(procs, wall: wall, conns: conns)
+        let top = engine.procCPUs(procs, mono: t0, conns: conns)
+        let thermal = smc.sampleThermal()
         if !paused.value {
-            engine.evaluate(cpu: cpu, mem: mem, procList: top, wall: wall)
+            engine.evaluate(cpu: cpu, mem: mem, procList: top, thermal: thermal, mono: t0)
         }
         let net = netS.sample() ?? NetSnap()
         let io = ioS.sample()
+        let fanStatus = fanController.evaluate(cfg: FanConfig.load(), perf: PerfLockConfig.load(),
+                                               thermal: thermal, paused: paused.value) { [weak self] in
+            self?.logger.write($0)
+        }
         if tickN % 5 == 0 { volumes = listVolumes() }   // 磁盘容量 15 秒刷新一次就够
         tickN += 1
 
@@ -429,7 +573,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         snap.volumes = volumes
         snap.topCpu = top
         snap.apps = engine.lastApps.isEmpty ? groupByApp(top) : engine.lastApps
-        snap.thermal = ProcessInfo.processInfo.thermalState
+        snap.thermal = thermal.thermalState
+        snap.thermalSnap = thermal
+        snap.fanStatus = fanStatus
 
         // —— 自动处理（默认关闭；只处理名单内应用）——
         if !paused.value,
@@ -466,6 +612,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     private var uiVisible: Bool {
         if popover.isShown { return true }
         if let w = dashWindow, w.isVisible, w.occlusionState.contains(.visible) { return true }
+        if let w = settingsWindow, w.isVisible, w.occlusionState.contains(.visible) { return true }
         return false
     }
 
@@ -473,7 +620,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         guard s.cpu != nil, s.mem != nil else { return }
         let busy = Int(s.busy.rounded())
         let mp = Int((s.memFrac * 100).rounded())
-        let text = paused.value ? " 已暂停" : " \(busy)%  \(mp)%"
+        var text = paused.value ? " 已暂停" : " \(busy)%  \(mp)%"
+        if !paused.value, UserDefaults.standard.bool(forKey: K.showTempInMenuBar), let temp = s.thermalSnap.cpuTemp {
+            text += "  \(Int(temp.rounded()))°"
+        }
         let (h, _) = s.health
         let key = text + "\(h)"
         guard key != lastTitle else { return }   // 没变化就不重绘
@@ -488,8 +638,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     // ---------- 弹窗 / 窗口 ----------
 
     @objc private func togglePopover(_ sender: Any?) {
+        if let ev = NSApp.currentEvent, ev.type == .rightMouseUp || (ev.type == .leftMouseUp && ev.modifierFlags.contains(.control)) {
+            showStatusContextMenu()
+            return
+        }
         if popover.isShown { popover.performClose(sender) } else { showPopover() }
     }
+
+    private func showStatusContextMenu() {
+        popover.performClose(nil)
+        let menu = NSMenu()
+        menu.addItem(withTitle: "打开监控窗口", action: #selector(menuOpenDashboard), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "设置…", action: #selector(menuOpenSettings), keyEquivalent: ",").target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle: paused.value ? "恢复监控" : "暂停监控", action: #selector(menuTogglePause), keyEquivalent: "").target = self
+        menu.addItem(withTitle: model.perfLockOn ? "关闭性能锁频" : "开启性能锁频（防降频）", action: #selector(menuTogglePerfLock), keyEquivalent: "").target = self
+        if latest.thermalSnap.hasFans && (latest.fanStatus.active || latest.thermalSnap.anyManual) {
+            menu.addItem(withTitle: "恢复风扇系统自动", action: #selector(menuRestoreFan), keyEquivalent: "").target = self
+        }
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "退出 MacMon", action: #selector(menuQuit), keyEquivalent: "q").target = self
+        statusItem.menu = menu
+        statusItem.button?.performClick(nil)
+        statusItem.menu = nil
+    }
+
+    @objc private func menuOpenDashboard() { showDashboard() }
+    @objc private func menuOpenSettings() { showSettings() }
+    @objc private func menuTogglePause() { model.togglePause() }
+    @objc private func menuTogglePerfLock() { model.togglePerfLock() }
+    @objc private func menuRestoreFan() { model.restoreFanAuto() }
+    @objc private func menuQuit() { NSApp.terminate(nil) }
 
     private func showPopover() {
         guard let b = statusItem.button, !popover.isShown else { return }
@@ -497,6 +676,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
         NSApp.activate(ignoringOtherApps: true)
         popover.contentViewController?.view.window?.makeKey()
+        DispatchQueue.main.async { [weak self] in
+            self?.popover.contentViewController?.view.window?.makeFirstResponder(nil)
+        }
     }
 
     func popoverDidShow(_ notification: Notification) { model.snap = latest }
@@ -587,7 +769,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         if uiVisible { model.snap = latest }
     }
 
-    private func showSettings() {
+    private func showSettings(tab: Int? = nil) {
         popover.performClose(nil)
         if settingsWindow == nil {
             // 系统偏好设置风格：顶部工具栏图标标签页，每页固定尺寸、内容自己滚动
@@ -606,6 +788,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
             }
             page("阈值", "gauge.with.dots.needle.67percent", AlertSettingsView())
             page("通知", "bell.badge", NotifySettingsView(m: model))
+            page("锁频与风扇", "fan", FanSettingsView(m: model))
             page("自动处理", "bolt.shield", AutoKillSettingsView(m: model))
             page("通用", "gearshape", GeneralSettingsView(m: model))
 
@@ -619,7 +802,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
             w.setFrameAutosaveName("MacMonSettings")
             settingsWindow = w
         }
+        if let tab = tab, let tabs = settingsWindow?.contentViewController as? NSTabViewController,
+           tab >= 0 && tab < tabs.tabViewItems.count {
+            tabs.selectedTabViewItemIndex = tab
+        }
         model.snap = latest   // 让「添加正在运行的应用」列表是最新的
+        model.fanAuthorized = FanHelper.isAuthorized()
+        model.sipKextAllowed = isSIPKextAllowed()
+        model.msrDriverInstalled = FanHelper.isMSRDriverInstalled()
         NSApp.activate(ignoringOtherApps: true)
         settingsWindow?.makeKeyAndOrderFront(nil)
         // 打开时不要自动选中第一个输入框
@@ -649,7 +839,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
             logger.write("🤖 \(name) 在倒计时期间已自行退出")
             return
         }
+        autoKiller.recordKill()
         terminateApp(v) { [weak self] forced in
+            self?.tickQ.async { self?.autoKiller.finished(name) }
             self?.logger.write("🤖 \(name) " + (forced > 0 ? "正常退出无响应，已强制结束" : "已正常退出"))
         }
     }
@@ -717,13 +909,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     // ---------- 结束进程 ----------
 
     /// 手动结束（确认已在行内完成）：不关弹窗、不弹系统对话框，结果在界面底部提示
-    private func performKill(name: String, pids: [pid_t]) {
-        guard !model.killing.contains(name) else { return }
-        model.killing.insert(name)
+    private func performKill(id: String, name: String, pids: [pid_t]) {
+        guard !model.killing.contains(id) else { return }
+        model.killing.insert(id)
         logger.write("手动结束 \(name) \(pids)")
         terminatePids(pids) { [weak self] forced, denied in
             guard let self = self else { return }
-            self.model.killing.remove(name)
+            self.model.killing.remove(id)
             let text: String
             let ok: Bool
             if denied {

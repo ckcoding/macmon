@@ -9,11 +9,14 @@ swiftc -O -swift-version 5 Sources/*.swift macmon.swift main.swift -o macmon -fr
 echo "▸ 编译 App …"
 APP=MacMon.app
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Helpers"
 swiftc -O -swift-version 5 Sources/*.swift app/*.swift -o "$APP/Contents/MacOS/MacMon" \
     -framework AppKit -framework SwiftUI -framework UserNotifications -framework ServiceManagement -framework IOKit -framework SystemConfiguration
+swiftc -O -swift-version 5 Sources/SMC.swift tools/fanhelper/main.swift -o "$APP/Contents/Helpers/macmon-fan" \
+    -framework IOKit
 cp app/Info.plist "$APP/Contents/Info.plist"
 cp app/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+codesign --force --sign - "$APP/Contents/Helpers/macmon-fan" 2>/dev/null || true
 codesign --force --sign - "$APP" 2>/dev/null || true
 
 echo "✅ CLI: $(pwd)/macmon"

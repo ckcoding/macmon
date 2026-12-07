@@ -57,6 +57,19 @@
 
 每个 Webhook 都有「发送测试消息」按钮，并按各平台返回码（errcode / code）判断是否真正成功。请求在后台发送、8 秒超时、在途上限 8 个，网络不通时直接放弃，不会影响 MacMon。
 
+## 风扇自动控制（默认关闭）
+
+在「设置 → 风扇」可实时查看 CPU 温度、降频状态和风扇转速，并按需开启自动风扇控制：
+
+- **触发条件**：
+  - **保持温度**：CPU 温度超过目标温度（默认 70°C）时启动风扇，降到 `目标温度 - 回落温差` 以下自动交回系统
+  - **降频启动**：通过内核 `IOPMCopyCPUPowerStatus` 与 `ThermalState` 检测到过热降频时立即启动风扇，降频解除并冷却后交回系统
+  - **温控 + 防降频**：满足任一条件即启动
+- **速率策略**：
+  - **速率自动**：按温差 / 降频幅度平滑无级调速，兼顾散热与噪音
+  - **拉满全速**：触发后直接 100% 全速散热
+- **安全与权限**：读取温度和转速无需权限；调节转速需在设置里点一次「授权风扇控制」（输入管理员密码安装极简 `macmon-fan` 助手，仅操作风扇 SMC 键并钳位在硬件安全转速内）。退出应用、系统休眠或暂停监控时自动交回系统控制。无内置风扇机型（如 MacBook Air）自动降级为只读温度展示。
+
 ## 自动处理（默认关闭）
 
 在「设置 → 自动处理」开启，并把允许自动结束的应用加入名单。**以下条件全部满足才会动手**：
@@ -124,12 +137,15 @@ CPU 报警里出现「主要耗在内核」说明是内存不足导致疯狂换�
 ## 文件
 
 ```
-Sources/Sampling.swift   # 采样层（App/CLI 共用）
-Sources/Engine.swift     # 报警引擎
-app/main.swift           # App：看门狗、守护模式、菜单栏、采样循环
-app/UI.swift             # SwiftUI 界面
-app/AutoKill.swift       # 自动处理（决策 + 执行）
-app/AppIcon.icns         # 应用图标（tools/icon 生成）
-macmon.swift, main.swift # CLI
-~/.macmon/macmon.log     # 报警日志
+Sources/Sampling.swift       # 采样层（App/CLI 共用）
+Sources/SMC.swift            # AppleSMC 温度/风扇/降频采样与写入
+Sources/Engine.swift         # 报警引擎
+app/main.swift               # App：看门狗、守护模式、菜单栏、采样循环
+app/UI.swift                 # SwiftUI 界面
+app/FanControl.swift         # 自动风扇控制（温控/防降频 + 助手管理）
+app/AutoKill.swift           # 自动处理（决策 + 执行）
+app/AppIcon.icns             # 应用图标（tools/icon 生成）
+tools/fanhelper/main.swift   # 极简风扇控制特权助手 macmon-fan
+macmon.swift, main.swift     # CLI
+~/.macmon/macmon.log         # 报警日志
 ```
