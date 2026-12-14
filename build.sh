@@ -11,7 +11,7 @@ APP=MacMon.app
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Helpers"
 swiftc -O -swift-version 5 Sources/*.swift app/*.swift -o "$APP/Contents/MacOS/MacMon" \
-    -framework AppKit -framework SwiftUI -framework UserNotifications -framework ServiceManagement -framework IOKit -framework SystemConfiguration
+    -framework AppKit -framework SwiftUI -framework UserNotifications -framework ServiceManagement -framework IOKit -framework SystemConfiguration -framework ApplicationServices -framework Carbon
 swiftc -O -swift-version 5 Sources/SMC.swift tools/fanhelper/main.swift -o "$APP/Contents/Helpers/macmon-fan" \
     -framework IOKit
 cp app/Info.plist "$APP/Contents/Info.plist"

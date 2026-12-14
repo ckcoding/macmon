@@ -243,6 +243,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
 
     // —— 只在主线程访问 ——
     let model = Model()
+    let kbGuard = KeyboardGuard()
     var latest = Snapshot()
     var statusItem: NSStatusItem!
     let popover = NSPopover()
@@ -270,6 +271,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         }
 
         wireModel()
+        kbGuard.onLog = { [weak self] in self?.logger.write($0) }
+        kbGuard.onStatsChange = { [weak self] st in
+            DispatchQueue.main.async { self?.model.kbStats = st }
+        }
+        kbGuard.reload()
         trackFrontmost()
         setupStatusItem()
 
@@ -333,6 +339,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        kbGuard.stop()
         tickQ.sync {
             fanController.restoreAuto { self.logger?.write($0) }
         }
@@ -344,6 +351,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         model.fanAuthorized = FanHelper.isAuthorized()
         model.sipKextAllowed = isSIPKextAllowed()
         model.msrDriverInstalled = FanHelper.isMSRDriverInstalled()
+        model.kbAccessibilityTrusted = KeyboardGuard.isAccessibilityTrusted()
+        if UserDefaults.standard.bool(forKey: KB.enabled) && !kbGuard.stats.running && model.kbAccessibilityTrusted {
+            kbGuard.reload()
+        }
         model.perfLockOn = UserDefaults.standard.bool(forKey: PL.enabled)
         model.installMSRDriver = { [weak self] in
             guard let self = self else { return }
@@ -374,6 +385,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
             if let u = URL(string: "https://github.com/sicreative/VoltageShift") {
                 NSWorkspace.shared.open(u)
             }
+        }
+        model.kbAccessibilityTrusted = KeyboardGuard.isAccessibilityTrusted()
+        model.kbGuardOn = UserDefaults.standard.bool(forKey: KB.enabled)
+        model.reloadKBGuard = { [weak self] in
+            guard let self = self else { return }
+            self.model.kbAccessibilityTrusted = KeyboardGuard.isAccessibilityTrusted()
+            let cfg = KBConfig.load()
+            self.model.kbGuardOn = cfg.enabled
+            self.kbGuard.reload(cfg)
+        }
+        model.toggleKBGuard = { [weak self] in
+            guard let self = self else { return }
+            let next = !UserDefaults.standard.bool(forKey: KB.enabled)
+            UserDefaults.standard.set(next, forKey: KB.enabled)
+            self.model.kbGuardOn = next
+            self.model.kbAccessibilityTrusted = KeyboardGuard.isAccessibilityTrusted()
+            self.kbGuard.reload()
+            if next && !self.model.kbAccessibilityTrusted {
+                self.model.showToast("请先在「系统设置 → 辅助功能」授权 MacMon", ok: false)
+                KeyboardGuard.requestAccessibilityPermission()
+            } else {
+                self.model.showToast(next ? "已开启键盘防连击" : "已关闭键盘防连击", ok: true)
+            }
+        }
+        model.requestKBAccessibility = { [weak self] in
+            KeyboardGuard.requestAccessibilityPermission()
+            self?.model.kbAccessibilityTrusted = KeyboardGuard.isAccessibilityTrusted()
+        }
+        model.resetKBStats = { [weak self] in
+            self?.kbGuard.resetStats()
         }
         model.togglePerfLock = { [weak self] in
             guard let self = self else { return }
@@ -652,7 +693,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         menu.addItem(withTitle: "设置…", action: #selector(menuOpenSettings), keyEquivalent: ",").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: paused.value ? "恢复监控" : "暂停监控", action: #selector(menuTogglePause), keyEquivalent: "").target = self
-        menu.addItem(withTitle: model.perfLockOn ? "关闭性能锁频" : "开启性能锁频（防降频）", action: #selector(menuTogglePerfLock), keyEquivalent: "").target = self
+        menu.addItem(withTitle: model.perfLockOn ? "关闭防降频" : "开启防降频（高温不降频）", action: #selector(menuTogglePerfLock), keyEquivalent: "").target = self
+        menu.addItem(withTitle: model.kbGuardOn ? "关闭键盘防连击" : "开启键盘防连击", action: #selector(menuToggleKBGuard), keyEquivalent: "").target = self
         if latest.thermalSnap.hasFans && (latest.fanStatus.active || latest.thermalSnap.anyManual) {
             menu.addItem(withTitle: "恢复风扇系统自动", action: #selector(menuRestoreFan), keyEquivalent: "").target = self
         }
@@ -667,6 +709,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     @objc private func menuOpenSettings() { showSettings() }
     @objc private func menuTogglePause() { model.togglePause() }
     @objc private func menuTogglePerfLock() { model.togglePerfLock() }
+    @objc private func menuToggleKBGuard() { model.toggleKBGuard() }
     @objc private func menuRestoreFan() { model.restoreFanAuto() }
     @objc private func menuQuit() { NSApp.terminate(nil) }
 
@@ -789,6 +832,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
             page("阈值", "gauge.with.dots.needle.67percent", AlertSettingsView())
             page("通知", "bell.badge", NotifySettingsView(m: model))
             page("锁频与风扇", "fan", FanSettingsView(m: model))
+            page("防连击", "keyboard", KeyboardSettingsView(m: model))
             page("自动处理", "bolt.shield", AutoKillSettingsView(m: model))
             page("通用", "gearshape", GeneralSettingsView(m: model))
 
@@ -810,6 +854,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         model.fanAuthorized = FanHelper.isAuthorized()
         model.sipKextAllowed = isSIPKextAllowed()
         model.msrDriverInstalled = FanHelper.isMSRDriverInstalled()
+        model.kbAccessibilityTrusted = KeyboardGuard.isAccessibilityTrusted()
+        if UserDefaults.standard.bool(forKey: KB.enabled) && !kbGuard.stats.running && model.kbAccessibilityTrusted {
+            kbGuard.reload()
+        }
         NSApp.activate(ignoringOtherApps: true)
         settingsWindow?.makeKeyAndOrderFront(nil)
         // 打开时不要自动选中第一个输入框

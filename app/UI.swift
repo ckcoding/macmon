@@ -67,6 +67,7 @@ extension Snapshot {
             ? (thermal == .critical || (thermalSnap.cpuTemp ?? 0) >= 95)
             : (thermal == .critical || thermal == .serious || thermalSnap.isThrottling)
         if realOverheat { return (.bad, "机器过热，正在降频") }
+        if thermalSnap.schedulerLimit < 100 { return (.warn, "内核限流 \(thermalSnap.schedulerLimit)%（底壳偏热）") }
         if let m = mem, m.pressure == .warning { return (.warn, "内存压力较大") }
         if busy >= 70 { return (.warn, "CPU 繁忙") }
         if let m = mem, m.swapTotal > 0, Double(m.swapUsed) / Double(m.swapTotal) > 0.8 { return (.warn, "Swap 偏高") }
@@ -133,6 +134,9 @@ final class Model: ObservableObject {
     @Published var sipKextAllowed = false
     @Published var msrDriverInstalled = false
     @Published var perfLockOn = false
+    @Published var kbGuardOn = false
+    @Published var kbAccessibilityTrusted = false
+    @Published var kbStats = KBStats()
     @Published private var iconTick = 0
 
     /// 由 AppDelegate 注入的动作
@@ -169,6 +173,10 @@ final class Model: ObservableObject {
     var installMSRDriver: () -> Void = {}
     var removeMSRDriver: () -> Void = {}
     var openVoltageShiftDownload: () -> Void = {}
+    var toggleKBGuard: () -> Void = {}
+    var reloadKBGuard: () -> Void = {}
+    var requestKBAccessibility: () -> Void = {}
+    var resetKBStats: () -> Void = {}
     var testNotify: () -> Void = {}
     var revealLog: () -> Void = {}
     var quit: () -> Void = {}
@@ -544,12 +552,21 @@ struct ThermalFanBar: View {
                             }
                             if t.isThrottling {
                                 if fs.msrActive {
-                                    Text("已拦截降频")
-                                        .font(.system(size: 10, weight: .medium))
-                                        .foregroundStyle(.green)
-                                        .padding(.horizontal, 5).padding(.vertical, 1.5)
-                                        .background(Color.green.opacity(0.14), in: Capsule())
-                                        .help("系统请求限速 \(t.speedLimit)%，已由硬件 MSR 拦截保持满频")
+                                    if t.schedulerLimit < 100 {
+                                        Text("内核限流 \(t.schedulerLimit)%")
+                                            .font(.system(size: 10, weight: .medium))
+                                            .foregroundStyle(.orange)
+                                            .padding(.horizontal, 5).padding(.vertical, 1.5)
+                                            .background(Color.orange.opacity(0.14), in: Capsule())
+                                            .help("CPU 主频已由 MSR 保住，但底壳偏热触发 kernel_task 抢占时间片（建议电源线换插右侧口/垫高散热）")
+                                    } else {
+                                        Text("已拦截降频")
+                                            .font(.system(size: 10, weight: .medium))
+                                            .foregroundStyle(.green)
+                                            .padding(.horizontal, 5).padding(.vertical, 1.5)
+                                            .background(Color.green.opacity(0.14), in: Capsule())
+                                            .help("系统请求限速 \(t.speedLimit)%，已由硬件 MSR 拦截保持满频")
+                                    }
                                 } else {
                                     Text(t.speedLimit < 100 ? "降频 \(t.speedLimit)%" : "降频中")
                                         .font(.system(size: 10, weight: .medium))
@@ -1508,6 +1525,135 @@ struct FanSettingsView: View {
             }
         }
         .formStyle(.grouped)
+    }
+}
+
+// MARK: - 键盘防连击（Unshaky 模式）
+
+struct KeyboardSettingsView: View {
+    @ObservedObject var m: Model
+    @AppStorage(KB.defaultDelayMs) private var defaultDelayMs = 40
+    @State private var perKey: [Int: Int] = KBConfig.load().perKeyDelays
+
+    private var sortedPerKey: [(Int, Int)] {
+        perKey.sorted { KeyNames.label($0.key) < KeyNames.label($1.key) }
+    }
+
+    private var topBlocked: [(Int, Int)] {
+        m.kbStats.byKey.sorted { ($0.value, $0.key) > ($1.value, $1.key) }
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                LabeledContent("辅助功能权限") {
+                    HStack(spacing: 8) {
+                        Label(m.kbAccessibilityTrusted ? "已授权" : "未授权",
+                              systemImage: m.kbAccessibilityTrusted ? "checkmark.shield.fill" : "exclamationmark.shield")
+                            .foregroundStyle(m.kbAccessibilityTrusted ? .green : .orange)
+                        if !m.kbAccessibilityTrusted {
+                            Button("打开系统设置授权") { m.requestKBAccessibility() }
+                                .controlSize(.small)
+                                .buttonStyle(.borderedProminent)
+                        }
+                        Button("刷新") { m.reloadKBGuard() }
+                            .controlSize(.small)
+                    }
+                }
+                Toggle(isOn: Binding(get: { m.kbGuardOn }, set: { _ in m.toggleKBGuard() })) {
+                    Text("开启键盘防连击（Unshaky 模式）")
+                    Text("过滤蝶式键盘在极短时间内误触发的重复敲击，不影响长按连发")
+                }
+                LabeledContent("运行状态") {
+                    if m.kbStats.running {
+                        Label("已拦截 \(m.kbStats.totalBlocked) 次误连击", systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                            .monospacedDigit()
+                    } else if m.kbGuardOn && !m.kbAccessibilityTrusted {
+                        Text("等待辅助功能授权").foregroundStyle(.orange)
+                    } else {
+                        Text("未开启").foregroundStyle(.secondary)
+                    }
+                }
+                LabeledContent("全局默认去抖延迟") {
+                    HStack(spacing: 6) {
+                        Text("\(defaultDelayMs) ms").monospacedDigit().frame(width: 52, alignment: .trailing)
+                        Stepper("", value: $defaultDelayMs, in: 0...150, step: 5).labelsHidden()
+                    }
+                }
+                .disabled(!m.kbGuardOn)
+                .onChange(of: defaultDelayMs) { _, _ in m.reloadKBGuard() }
+            } header: { Text("防连击") } footer: {
+                SectionNote("建议默认 40–60 ms（设为 0 表示只对下方单独配置的按键生效）。如果某个键依然连击，可在下方单独把该键调高到 70–100 ms。")
+            }
+
+            if !topBlocked.isEmpty {
+                Section {
+                    ForEach(topBlocked.prefix(8), id: \.0) { code, count in
+                        HStack {
+                            Text(KeyNames.label(code)).font(.system(size: 12, weight: .medium))
+                            Spacer()
+                            Text("已拦截 \(count) 次").foregroundStyle(.secondary).monospacedDigit()
+                            Button("+20ms") {
+                                let cur = perKey[code] ?? defaultDelayMs
+                                perKey[code] = min(200, cur + 20)
+                                savePerKey()
+                            }
+                            .controlSize(.small)
+                            .help("把该键的防连击阈值提高 20ms")
+                        }
+                    }
+                    LabeledContent("") {
+                        Button("清空统计") { m.resetKBStats() }
+                            .controlSize(.small)
+                    }
+                } header: { Text("本次运行拦截记录") }
+            }
+
+            Section {
+                if sortedPerKey.isEmpty {
+                    Text("暂无单键自定义（所有按键均使用全局默认 \(defaultDelayMs) ms）。")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(sortedPerKey, id: \.0) { code, ms in
+                    HStack(spacing: 8) {
+                        Text(KeyNames.label(code))
+                        Spacer()
+                        Text("\(ms) ms").monospacedDigit().foregroundStyle(.secondary).frame(width: 48, alignment: .trailing)
+                        Stepper("", value: Binding(
+                            get: { perKey[code] ?? ms },
+                            set: { perKey[code] = min(200, max(0, $0)); savePerKey() }
+                        ), in: 0...200, step: 5).labelsHidden()
+                        Button {
+                            perKey[code] = nil
+                            savePerKey()
+                        } label: {
+                            Image(systemName: "minus.circle.fill").foregroundStyle(.red)
+                        }
+                        .buttonStyle(.borderless)
+                        .help("恢复跟随全局默认")
+                    }
+                }
+                Menu {
+                    ForEach(KeyNames.pickable.filter { perKey[$0.code] == nil }, id: \.code) { item in
+                        Button(item.label) {
+                            perKey[item.code] = max(60, defaultDelayMs + 20)
+                            savePerKey()
+                        }
+                    }
+                } label: { Label("为指定按键设置专属延迟", systemImage: "plus") }
+                .fixedSize()
+            } header: { Text("单键自定义阈值") } footer: {
+                SectionNote("设为 0 ms 可对某个特定按键关闭防连击；例如经常快速双击的方向键或退格键可单独设为 0 或 25 ms。")
+            }
+            .disabled(!m.kbGuardOn)
+        }
+        .formStyle(.grouped)
+    }
+
+    private func savePerKey() {
+        KBConfig.savePerKey(perKey)
+        m.reloadKBGuard()
     }
 }
 
