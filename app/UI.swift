@@ -855,7 +855,14 @@ struct HeaderView: View {
                 .frame(width: 36, height: 36)
                 .padding(-3)
             VStack(alignment: .leading, spacing: 1) {
-                Text("MacMon").font(.system(size: 14, weight: .semibold))
+                HStack(spacing: 5) {
+                    Text("MacMon").font(.system(size: 14, weight: .semibold))
+                    Text("v\(VERSION) · \(ARCH_LABEL)")
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(Color.primary.opacity(0.06), in: Capsule())
+                }
                 Text(paused ? "监控已暂停" : msg).font(.system(size: 11)).foregroundStyle(.secondary)
             }
             Spacer()
@@ -1399,6 +1406,7 @@ struct FanSettingsView: View {
                 SectionNote("\(perfMode.summary)。关闭防降频、暂停监控、休眠或退出 MacMon 时会自动恢复原设置。")
             }
 
+            #if arch(x86_64)
             Section {
                 LabeledContent("SIP 状态") {
                     Label(m.sipKextAllowed ? "已允许内核扩展（可用）" : "SIP 已开启（需先关闭）",
@@ -1457,6 +1465,7 @@ struct FanSettingsView: View {
             } header: { Text("硬件级 MSR 防降频（Intel · 需关闭 SIP）") } footer: {
                 SectionNote("关闭「超温时自动退让功耗墙」后，即使温度升高也不会主动撤销 PL1/PL2 锁定（芯片自身约 100°C 底层硬件保护仍始终有效）。空闲时 CPU 仍正常降频省电。")
             }
+            #endif
 
             Section {
                 Toggle(isOn: $enabled) {
@@ -1732,6 +1741,7 @@ struct AutoKillSettingsView: View {
 struct GeneralSettingsView: View {
     @ObservedObject var m: Model
     @AppStorage(K.showTempInMenuBar) private var showTemp = false
+    @AppStorage(K.showFanInMenuBar) private var showFan = true
 
     var body: some View {
         Form {
@@ -1749,9 +1759,14 @@ struct GeneralSettingsView: View {
                     Text("在 CPU% 与内存% 右侧显示实时温度（如 54°）")
                 }
                 .onChange(of: showTemp) { _, _ in m.refreshStatusBar() }
+                Toggle(isOn: $showFan) {
+                    Text("菜单栏显示风扇转速")
+                    Text("在顶部菜单栏显示当前最高风扇转速（如 6316rpm）")
+                }
+                .onChange(of: showFan) { _, _ in m.refreshStatusBar() }
             } header: { Text("运行") }
             Section {
-                LabeledContent("报警日志") {
+                LabeledContent("报警与诊断日志") {
                     Button("在访达中显示") { m.revealLog() }
                 }
                 LabeledContent("通知") {
@@ -1759,7 +1774,8 @@ struct GeneralSettingsView: View {
                 }
             } header: { Text("工具") }
             Section {
-                LabeledContent("版本", value: VERSION)
+                LabeledContent("版本", value: "v\(VERSION) (\(ARCH_LABEL))")
+                LabeledContent("特权助手", value: FanHelper.helperVersion().map { "macmon-fan v\($0)" } ?? "未授权")
                 LabeledContent("MacMon 自身") {
                     Text(String(format: "CPU %.1f%% · 内存 %@", m.snap.me.cpuPct, bytes(m.snap.me.footprint)))
                         .monospacedDigit().foregroundStyle(.secondary)

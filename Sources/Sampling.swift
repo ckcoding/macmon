@@ -11,7 +11,24 @@ import Foundation
 import Darwin
 import IOKit
 
-let VERSION = "2.1.0"
+let VERSION = "2.2.0"
+
+#if arch(arm64)
+let IS_APPLE_SILICON = true
+let ARCH_LABEL = "Apple Silicon"
+#else
+let IS_APPLE_SILICON = false
+let ARCH_LABEL = "Intel"
+#endif
+
+/// 读取 sysctl 字符串值（用于启动诊断日志记录机型与芯片）
+func sysctlString(_ name: String) -> String {
+    var size = 0
+    guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 1 else { return "unknown" }
+    var buf = [CChar](repeating: 0, count: size)
+    guard sysctlbyname(name, &buf, &size, nil, 0) == 0 else { return "unknown" }
+    return String(cString: buf)
+}
 
 // MARK: - 配置
 
@@ -99,6 +116,46 @@ func sh(_ path: String, _ args: [String], timeout: Double = 5) -> Int32 {
         return -2
     }
     return p.terminationStatus
+}
+
+/// 运行外部命令并捕获合并后的 stdout+stderr，带超时保护。
+func shCapture(_ path: String, _ args: [String], timeout: Double = 5) -> (code: Int32, output: String) {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: path)
+    p.arguments = args
+    p.standardInput = FileHandle.nullDevice
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = pipe
+    var buf = Data()
+    let bufLock = NSLock()
+    let readDone = DispatchSemaphore(value: 0)
+    DispatchQueue.global(qos: .utility).async {
+        let d = pipe.fileHandleForReading.readDataToEndOfFile()
+        bufLock.lock(); buf = d; bufLock.unlock()
+        readDone.signal()
+    }
+    let done = DispatchSemaphore(value: 0)
+    p.terminationHandler = { _ in done.signal() }
+    do { try p.run() } catch {
+        try? pipe.fileHandleForWriting.close()
+        return (-1, "\(error)")
+    }
+    try? pipe.fileHandleForWriting.close()
+    if done.wait(timeout: .now() + timeout) == .timedOut {
+        p.terminate()
+        if done.wait(timeout: .now() + 0.5) == .timedOut {
+            kill(p.processIdentifier, SIGKILL)
+            _ = done.wait(timeout: .now() + 0.5)
+        }
+        _ = readDone.wait(timeout: .now() + 0.5)
+        bufLock.lock(); let partial = String(data: buf, encoding: .utf8) ?? ""; bufLock.unlock()
+        let trimmed = partial.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (-2, trimmed.isEmpty ? "命令执行超时 (\(Int(timeout))s)" : "超时: \(trimmed)")
+    }
+    _ = readDone.wait(timeout: .now() + 1.0)
+    bufLock.lock(); let out = String(data: buf, encoding: .utf8) ?? ""; bufLock.unlock()
+    return (p.terminationStatus, out.trimmingCharacters(in: .whitespacesAndNewlines))
 }
 
 func loadAvg() -> (Double, Double, Double)? {

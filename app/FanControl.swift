@@ -7,6 +7,7 @@
 //   4. 死区防抖（转速变化 ≥4% 才写入）+ 回落温差（防频繁启停），极低开销。
 import Foundation
 import Darwin
+import IOKit
 import IOKit.pwr_mgt
 
 // MARK: - 配置键与枚举
@@ -21,6 +22,7 @@ enum FC {
     static let cooldownSec = "fanThrottleCooldown"  // 秒
 }
 
+#if arch(x86_64)
 @_silgen_name("csr_check")
 private func _csr_check(_ mask: UInt32) -> Int32
 
@@ -28,6 +30,9 @@ private func _csr_check(_ mask: UInt32) -> Int32
 func isSIPKextAllowed() -> Bool {
     _csr_check(1 << 0) == 0
 }
+#else
+func isSIPKextAllowed() -> Bool { false }
+#endif
 
 enum PL {
     static let enabled = "perfLockEnabled"
@@ -231,6 +236,12 @@ enum FanHelper {
         }
     }
 
+    static func helperVersion() -> String? {
+        guard isAuthorized() else { return nil }
+        let res = shCapture(installedPath, ["version"], timeout: 2)
+        return res.code == 0 && !res.output.isEmpty ? res.output : nil
+    }
+
     @discardableResult
     static func setAuto() -> Bool {
         guard isAuthorized() else { return false }
@@ -243,12 +254,17 @@ enum FanHelper {
         return sh(installedPath, ["max"], timeout: 3) == 0
     }
 
+    static func setPctDetailed(_ pct: Int) -> (ok: Bool, code: Int32, detail: String) {
+        guard isAuthorized() else { return (false, -1, "未授权 macmon-fan") }
+        let clamped = min(100, max(0, pct))
+        let args = clamped >= 100 ? ["max"] : ["pct", "\(clamped)"]
+        let res = shCapture(installedPath, args, timeout: 3)
+        return (res.code == 0, res.code, res.output)
+    }
+
     @discardableResult
     static func setPct(_ pct: Int) -> Bool {
-        guard isAuthorized() else { return false }
-        let clamped = min(100, max(0, pct))
-        if clamped >= 100 { return setMax() }
-        return sh(installedPath, ["pct", "\(clamped)"], timeout: 3) == 0
+        setPctDetailed(pct).ok
     }
 
     @discardableResult
@@ -257,14 +273,31 @@ enum FanHelper {
         return sh(installedPath, ["lowpower", on ? "1" : "0"], timeout: 3) == 0
     }
 
-    // MARK: - 硬件级 MSR 驱动（VoltageShift）
+    // MARK: - 硬件级 MSR 驱动（仅 Intel · VoltageShift）
 
+    #if arch(x86_64)
     static func isMSRDriverInstalled() -> Bool {
         var st1 = stat(), st2 = stat()
         guard lstat(vsBinPath, &st1) == 0, lstat(vsKextPath, &st2) == 0 else { return false }
         let ok1 = st1.st_uid == 0 && (st1.st_mode & (S_IWGRP | S_IWOTH)) == 0 && (st1.st_mode & S_IXUSR) != 0
         let ok2 = st2.st_uid == 0 && (st2.st_mode & (S_IWGRP | S_IWOTH)) == 0
         return ok1 && ok2
+    }
+
+    /// 通过 IOKit 零开销检测 VoltageShift.kext 是否已在内核中加载
+    static func isMSRKextLoaded() -> Bool {
+        let port: mach_port_t
+        if #available(macOS 12.0, *) {
+            port = kIOMainPortDefault
+        } else {
+            port = 0
+        }
+        let svc = IOServiceGetMatchingService(port, IOServiceMatching("VoltageShiftAnVMSR"))
+        if svc != IO_OBJECT_NULL {
+            IOObjectRelease(svc)
+            return true
+        }
+        return false
     }
 
     /// 从用户选择的目录（包含 voltageshift 与 VoltageShift.kext）安装到 root 受信任目录
@@ -309,22 +342,41 @@ enum FanHelper {
     }
 
     @discardableResult
-    static func applyMSRLock(disableBDProchot: Bool, pl1: Int, pl2: Int, keepTurbo: Bool) -> Bool {
-        guard isAuthorized(), isMSRDriverInstalled() else { return false }
-        return sh(installedPath, [
+    static func applyMSRLock(disableBDProchot: Bool, pl1: Int, pl2: Int, keepTurbo: Bool) -> (ok: Bool, code: Int32, detail: String) {
+        guard isAuthorized(), isMSRDriverInstalled() else {
+            return (false, -1, "未授权 macmon-fan 或未安装 VoltageShift 驱动")
+        }
+        let res = shCapture(installedPath, [
             "msr-lock",
             disableBDProchot ? "1" : "0",
             "\(pl1)",
             "\(pl2)",
             keepTurbo ? "1" : "0",
-        ], timeout: 15) == 0
+        ], timeout: 15)
+        return (res.code == 0, res.code, res.output)
     }
 
     @discardableResult
     static func restoreMSR() -> Bool {
-        guard isAuthorized(), isMSRDriverInstalled() else { return false }
+        guard isAuthorized(), isMSRDriverInstalled(), isMSRKextLoaded() else { return false }
         return sh(installedPath, ["msr-restore"], timeout: 5) == 0
     }
+    #else
+    static func isMSRDriverInstalled() -> Bool { false }
+    static func isMSRKextLoaded() -> Bool { false }
+    static func installMSRDriver(fromDir dir: String, completion: @escaping (Bool, String) -> Void) {
+        DispatchQueue.main.async { completion(false, "Apple Silicon 无需安装 Intel MSR 驱动") }
+    }
+    static func removeMSRDriver(completion: @escaping (Bool, String) -> Void) {
+        DispatchQueue.main.async { completion(false, "Apple Silicon 无 Intel MSR 驱动") }
+    }
+    @discardableResult
+    static func applyMSRLock(disableBDProchot: Bool, pl1: Int, pl2: Int, keepTurbo: Bool) -> (ok: Bool, code: Int32, detail: String) {
+        (false, 11, "Apple Silicon 不支持 Intel MSR")
+    }
+    @discardableResult
+    static func restoreMSR() -> Bool { false }
+    #endif
 
     private static func shellEscape(_ s: String) -> String {
         s.replacingOccurrences(of: "'", with: "'\\''")
@@ -364,6 +416,9 @@ final class FanController {
     private var lastMSRApply: Double = -1e9
     private var msrFailCount = 0
     private var msrBackoffUntil: Double = -1e9
+    private var msrStopped = false
+    private var lastMSREnabled = false
+    private var lastLoggedSpeedLimit = 100
     private var lastStatus = FanControlStatus()
 
     private func setSleepPrevent(_ on: Bool) {
@@ -411,6 +466,18 @@ final class FanController {
         setSleepPrevent(lockActive && perf.preventSleep)
         st.sleepPrevented = sleepAssertionID != 0
         let now = monoNow()
+        // 记录明显降频/恢复事件，方便事后通过 macmon.log 排查散热与供电问题
+        let curLimit = min(thermal.speedLimit, thermal.schedulerLimit)
+        if (curLimit < 100 && lastLoggedSpeedLimit == 100)
+            || (curLimit == 100 && lastLoggedSpeedLimit < 100)
+            || (curLimit < 100 && abs(curLimit - lastLoggedSpeedLimit) >= 15) {
+            let tempStr = thermal.cpuTemp.map { String(format: "%.1f°C", $0) } ?? "N/A"
+            let fanStr = thermal.fans.isEmpty
+                ? "无风扇"
+                : thermal.fans.map { String(format: "F%d=%.0frpm", $0.index, $0.currentRPM) }.joined(separator: ",")
+            log("📉 降频状态变化: speed=\(thermal.speedLimit)% sched=\(thermal.schedulerLimit)% thermal=\(thermal.thermalState.rawValue) temp=\(tempStr) fans=[\(fanStr)]")
+            lastLoggedSpeedLimit = curLimit
+        }
         if lockActive {
             if !wasPerfLocked {
                 wasPerfLocked = true
@@ -424,7 +491,16 @@ final class FanController {
                 }
             }
 
-            // —— 硬件级 MSR 防降频（BD PROCHOT + PL1/PL2 + Turbo；可选超温红线退让）——
+            #if arch(x86_64)
+            // —— 硬件级 MSR 防降频（仅 Intel：BD PROCHOT + PL1/PL2 + Turbo；可选超温红线退让）——
+            // 用户重新打开 MSR 开关时，重置熔断与退避状态允许重试
+            if perf.msrEnabled && !lastMSREnabled {
+                msrStopped = false
+                msrFailCount = 0
+                msrBackoffUntil = -1e9
+            }
+            lastMSREnabled = perf.msrEnabled
+
             if perf.msrEnabled && auth && isSIPKextAllowed() && FanHelper.isMSRDriverInstalled() {
                 if perf.msrSafePause, let temp = thermal.cpuTemp {
                     if temp >= perf.msrSafeTemp {
@@ -440,38 +516,71 @@ final class FanController {
                     msrThermalPaused = false
                 }
                 st.msrSafePaused = msrThermalPaused
+
+                // 若此前因 kext 未加载/连续失败而自动熔断，只有检测到 kext 重新加载才自动恢复，避免打死系统
+                if msrStopped && FanHelper.isMSRKextLoaded() {
+                    msrStopped = false
+                    msrFailCount = 0
+                    msrBackoffUntil = -1e9
+                    log("🔓 检测到 VoltageShift.kext 已加载，自动恢复硬件 MSR 锁频")
+                }
+
                 let interval = thermal.isThrottling ? 2.5 : 12.0
-                if now >= msrBackoffUntil && (!msrApplied || now - lastMSRApply >= interval) {
+                if !msrStopped && now >= msrBackoffUntil && (!msrApplied || now - lastMSRApply >= interval) {
                     let pl1 = (!msrThermalPaused && perf.msrPowerLock) ? perf.msrPL1 : 0
                     let pl2 = (!msrThermalPaused && perf.msrPowerLock) ? perf.msrPL2 : 0
-                    let ok = FanHelper.applyMSRLock(
+                    let res = FanHelper.applyMSRLock(
                         disableBDProchot: perf.msrDisableBDProchot,
                         pl1: pl1,
                         pl2: pl2,
                         keepTurbo: perf.msrKeepTurbo
                     )
+                    let kextLoaded = FanHelper.isMSRKextLoaded()
                     lastMSRApply = now
-                    if ok {
+                    if res.ok && kextLoaded {
                         msrFailCount = 0
+                        msrBackoffUntil = -1e9
                         if !msrApplied {
-                            log("🔒 硬件级 MSR 锁频已生效（BD PROCHOT=\(perf.msrDisableBDProchot ? "关" : "保持")，PL=\(pl1 > 0 ? "\(pl1)/\(pl2)W" : "默认")）")
+                            log("🔒 硬件级 MSR 锁频已生效（BD PROCHOT=\(perf.msrDisableBDProchot ? "关" : "保持")，PL=\(pl1 > 0 ? "\(pl1)/\(pl2)W" : "默认")，Turbo=\(perf.msrKeepTurbo ? "开" : "默认")）")
                         }
                         msrApplied = true
                     } else {
+                        msrApplied = false
                         msrFailCount += 1
-                        if msrFailCount >= 3 {
-                            msrBackoffUntil = now + 45
-                            msrFailCount = 0
-                            log("⚠️ 硬件 MSR 写入连续失败（请确认在系统设置中允许了 VoltageShift.kext 并已重启），45 秒后重试")
+                        let detail = res.detail.isEmpty ? "无输出" : res.detail
+                        let errMeta = "rc=\(res.code), kext=\(kextLoaded ? "已加载" : "未加载"), detail=\(detail)"
+                        if !kextLoaded {
+                            if msrFailCount >= 2 {
+                                msrStopped = true
+                                log("🛑 VoltageShift.kext 无法加载，已自动停止硬件 MSR 锁频（\(errMeta)）")
+                            } else {
+                                msrBackoffUntil = now + 60
+                                log("⚠️ VoltageShift.kext 未加载，60 秒后重试一次（\(errMeta)）")
+                            }
+                        } else if msrFailCount >= 3 {
+                            msrStopped = true
+                            log("🛑 硬件 MSR 写入连续失败 3 次，已自动停止本次 MSR 锁频（\(errMeta)）")
+                        } else {
+                            let delay: Double = msrFailCount == 1 ? 60 : 180
+                            msrBackoffUntil = now + delay
+                            log("⚠️ 硬件 MSR 写入失败（第 \(msrFailCount)/3 次），\(Int(delay)) 秒后退避重试（\(errMeta)）")
                         }
                     }
                 }
                 st.msrActive = msrApplied
-            } else if msrApplied {
-                if FanHelper.restoreMSR() { log("🔓 已恢复硬件 BD PROCHOT 默认设置") }
-                msrApplied = false
-                msrThermalPaused = false
+            } else {
+                if msrApplied {
+                    if FanHelper.restoreMSR() { log("🔓 已恢复硬件 BD PROCHOT 默认设置") }
+                    msrApplied = false
+                    msrThermalPaused = false
+                }
+                if !perf.msrEnabled {
+                    msrStopped = false
+                    msrFailCount = 0
+                    msrBackoffUntil = -1e9
+                }
             }
+            #endif
         } else if wasPerfLocked {
             wasPerfLocked = false
             if msrApplied {
@@ -659,7 +768,8 @@ final class FanController {
                 || !thermal.anyManual
             if needWrite {
                 let wasAuto = lastAppliedPct == nil
-                if FanHelper.setPct(pct) {
+                let wr = FanHelper.setPctDetailed(pct)
+                if wr.ok {
                     failCount = 0
                     lastAppliedPct = pct
                     if wasAuto {
@@ -667,10 +777,13 @@ final class FanController {
                     }
                 } else {
                     failCount += 1
+                    let detail = wr.detail.isEmpty ? "无输出" : wr.detail
                     if failCount >= 3 {
                         backoffUntil = now + 30
                         failCount = 0
-                        log("⚠️ 风扇转速写入连续失败，暂停控制 30 秒后重试")
+                        log("⚠️ 风扇转速写入连续失败，暂停控制 30 秒后重试（target=\(pct)%, rc=\(wr.code), detail=\(detail)）")
+                    } else {
+                        log("⚠️ 风扇转速写入失败（第 \(failCount)/3 次，target=\(pct)%, rc=\(wr.code), detail=\(detail)）")
                     }
                 }
             }
@@ -749,6 +862,8 @@ final class FanController {
             msrThermalPaused = false
             msrFailCount = 0
             msrBackoffUntil = -1e9
+            msrStopped = false
+            lastMSREnabled = false
         }
     }
 }

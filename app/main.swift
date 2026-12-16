@@ -182,6 +182,7 @@ enum K {
     static let cooldownMin = "cooldownMin"
     static let soundOn = "soundOn"
     static let showTempInMenuBar = "showTempInMenuBar"
+    static let showFanInMenuBar = "showFanInMenuBar"
     static let welcomed = "welcomed"
 }
 
@@ -262,7 +263,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
             options: [.userInitiatedAllowingIdleSystemSleep], reason: "MacMon 持续监控系统资源")
 
         logger = Logger(path: macmonDir + "/macmon.log", echo: false)
-        logger.write("MacMon.app \(VERSION) 启动（\(underAgent ? "守护模式" : "普通模式")）")
+        let osVer = ProcessInfo.processInfo.operatingSystemVersionString
+        let hwModel = sysctlString("hw.model")
+        let cpuBrand = sysctlString("machdep.cpu.brand_string")
+        let memGB = Int((Double(ProcessInfo.processInfo.physicalMemory) / 1073741824.0).rounded())
+        let helperVer = FanHelper.helperVersion().map { "v\($0)" } ?? "未授权"
+        #if arch(x86_64)
+        let archDiag = "SIP=\(isSIPKextAllowed() ? "关闭/允许kext" : "开启") MSR驱动=\(FanHelper.isMSRDriverInstalled() ? "已安装" : "未安装") kext=\(FanHelper.isMSRKextLoaded() ? "已加载" : "未加载")"
+        #else
+        let archDiag = "AppleSilicon原生模式(无Intel-MSR)"
+        #endif
+        logger.write("MacMon.app v\(VERSION) [\(ARCH_LABEL)] 启动（\(underAgent ? "守护模式" : "普通模式")）| model=\(hwModel) | cpu=\(cpuBrand) | mem=\(memGB)GB | macOS=\(osVer) | helper=\(helperVer) | \(archDiag)")
 
         let logger = self.logger!
         engine = Engine(cfg: Config.load(.standard)) { [weak self] category, title, body in
@@ -662,8 +673,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         let busy = Int(s.busy.rounded())
         let mp = Int((s.memFrac * 100).rounded())
         var text = paused.value ? " 已暂停" : " \(busy)%  \(mp)%"
-        if !paused.value, UserDefaults.standard.bool(forKey: K.showTempInMenuBar), let temp = s.thermalSnap.cpuTemp {
-            text += "  \(Int(temp.rounded()))°"
+        if !paused.value {
+            let d = UserDefaults.standard
+            if d.bool(forKey: K.showTempInMenuBar), let temp = s.thermalSnap.cpuTemp {
+                text += "  \(Int(temp.rounded()))°"
+            }
+            let showFan = d.object(forKey: K.showFanInMenuBar) == nil ? true : d.bool(forKey: K.showFanInMenuBar)
+            if showFan, let maxRPM = s.thermalSnap.fans.map(\.currentRPM).max() {
+                text += "  \(Int(maxRPM.rounded()))rpm"
+            }
         }
         let (h, _) = s.health
         let key = text + "\(h)"

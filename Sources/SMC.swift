@@ -259,16 +259,21 @@ final class SMCClient {
 
     func readCPUTemp() -> Double? {
         if cpuTempKeys == nil {
-            // 优先核心/封装温度（准确反映真实发热），兼容 Intel 与 Apple Silicon M1–M4
+            // 按芯片架构隔离传感器键，避免在 M 系列探测 Intel 键或在 Intel 探测 M 系列键
+            #if arch(arm64)
+            // Apple Silicon M1/M2/M3/M4 性能核与能效核温度
             let candidates = [
-                // Intel 核心/PECI
-                "TCXC", "TC0D", "TC0F", "TC0E", "TC1C", "TC2C", "TC3C", "TC4C", "TCSA", "TC0P",
-                // Apple Silicon M1/M2/M3/M4 性能核与能效核温度
                 "Tp09", "Tp0T", "Tp01", "Tp05", "Tp0D", "Tp0H", "Tp0L", "Tp0P", "Tp0X", "Tp0b",
                 "Tp0f", "Tp0j", "Tp0n", "Tp0r", "Tp0v", "Tp0z", "Tp1h", "Tp1t", "Tp1p", "Tp1l",
                 "Te05", "Te0L", "Te0P", "Te0S", "Te04", "Te09", "Te0H",
                 "Tc0a", "Tc0b", "Tf04", "Tf09", "Tf0A", "Tf0B", "Tf0D", "Tf0E",
             ]
+            #else
+            // Intel 核心/PECI 温度
+            let candidates = [
+                "TCXC", "TC0D", "TC0F", "TC0E", "TC1C", "TC2C", "TC3C", "TC4C", "TCSA", "TC0P",
+            ]
+            #endif
             var found: [String] = []
             for k in candidates {
                 if let t = readDouble(k), t > 10 && t < 125 {
@@ -289,6 +294,7 @@ final class SMCClient {
         return hi
     }
 
+    #if arch(x86_64)
     private static let cachedBaseFreqGHz: Double? = {
         var hz: UInt64 = 0
         var size = MemoryLayout<UInt64>.size
@@ -297,18 +303,21 @@ final class SMCClient {
         }
         return nil
     }()
+    #endif
 
     /// 一次采样温度、风扇、降频状态（无需 root）
     func sampleThermal() -> ThermalSnap {
         var snap = ThermalSnap()
         snap.thermalState = ProcessInfo.processInfo.thermalState
         snap.lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+        #if arch(x86_64)
         snap.baseFreqGHz = Self.cachedBaseFreqGHz
         var xcpm: Int32 = 0
         var xsize = MemoryLayout<Int32>.size
         if sysctlbyname("machdep.xcpm.cpu_thermal_level", &xcpm, &xsize, nil, 0) == 0 {
             snap.xcpmThermalLevel = Int(xcpm)
         }
+        #endif
         var dict: Unmanaged<CFDictionary>?
         if IOPMCopyCPUPowerStatus(&dict) == kIOReturnSuccess,
            let d = dict?.takeRetainedValue() as? [String: Any] {
