@@ -5,6 +5,7 @@
 //   2. 跳过系统长按连发（keyboardEventAutorepeat != 0），不影响正常长按删字/方向键。
 //   3. 拦截误触发的 keyDown 时同步丢弃配对的 keyUp，保持按键状态机干净。
 //   4. 若系统因超时临时禁用 tap，回调自动重新启用。
+#if arch(x86_64)
 import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
@@ -247,3 +248,4 @@ final class KeyboardGuard {
         return Unmanaged.passUnretained(event)
     }
 }
+#endif

@@ -244,7 +244,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
 
     // —— 只在主线程访问 ——
     let model = Model()
+    #if arch(x86_64)
     let kbGuard = KeyboardGuard()
+    #endif
     var latest = Snapshot()
     var statusItem: NSStatusItem!
     let popover = NSPopover()
@@ -282,11 +284,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         }
 
         wireModel()
+        #if arch(x86_64)
         kbGuard.onLog = { [weak self] in self?.logger.write($0) }
         kbGuard.onStatsChange = { [weak self] st in
             DispatchQueue.main.async { self?.model.kbStats = st }
         }
         kbGuard.reload()
+        #endif
         trackFrontmost()
         setupStatusItem()
 
@@ -350,7 +354,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        #if arch(x86_64)
         kbGuard.stop()
+        #endif
         tickQ.sync {
             fanController.restoreAuto { self.logger?.write($0) }
         }
@@ -362,10 +368,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         model.fanAuthorized = FanHelper.isAuthorized()
         model.sipKextAllowed = isSIPKextAllowed()
         model.msrDriverInstalled = FanHelper.isMSRDriverInstalled()
+        #if arch(x86_64)
         model.kbAccessibilityTrusted = KeyboardGuard.isAccessibilityTrusted()
         if UserDefaults.standard.bool(forKey: KB.enabled) && !kbGuard.stats.running && model.kbAccessibilityTrusted {
             kbGuard.reload()
         }
+        #endif
         model.perfLockOn = UserDefaults.standard.bool(forKey: PL.enabled)
         model.installMSRDriver = { [weak self] in
             guard let self = self else { return }
@@ -397,6 +405,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
                 NSWorkspace.shared.open(u)
             }
         }
+        #if arch(x86_64)
         model.kbAccessibilityTrusted = KeyboardGuard.isAccessibilityTrusted()
         model.kbGuardOn = UserDefaults.standard.bool(forKey: KB.enabled)
         model.reloadKBGuard = { [weak self] in
@@ -427,6 +436,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         model.resetKBStats = { [weak self] in
             self?.kbGuard.resetStats()
         }
+        #endif
         model.togglePerfLock = { [weak self] in
             guard let self = self else { return }
             let next = !UserDefaults.standard.bool(forKey: PL.enabled)
@@ -712,7 +722,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         menu.addItem(.separator())
         menu.addItem(withTitle: paused.value ? "恢复监控" : "暂停监控", action: #selector(menuTogglePause), keyEquivalent: "").target = self
         menu.addItem(withTitle: model.perfLockOn ? "关闭防降频" : "开启防降频（高温不降频）", action: #selector(menuTogglePerfLock), keyEquivalent: "").target = self
+        #if arch(x86_64)
         menu.addItem(withTitle: model.kbGuardOn ? "关闭键盘防连击" : "开启键盘防连击", action: #selector(menuToggleKBGuard), keyEquivalent: "").target = self
+        #endif
         if latest.thermalSnap.hasFans && (latest.fanStatus.active || latest.thermalSnap.anyManual) {
             menu.addItem(withTitle: "恢复风扇系统自动", action: #selector(menuRestoreFan), keyEquivalent: "").target = self
         }
@@ -727,7 +739,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     @objc private func menuOpenSettings() { showSettings() }
     @objc private func menuTogglePause() { model.togglePause() }
     @objc private func menuTogglePerfLock() { model.togglePerfLock() }
+    #if arch(x86_64)
     @objc private func menuToggleKBGuard() { model.toggleKBGuard() }
+    #endif
     @objc private func menuRestoreFan() { model.restoreFanAuto() }
     @objc private func menuQuit() { NSApp.terminate(nil) }
 
@@ -850,7 +864,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
             page("阈值", "gauge.with.dots.needle.67percent", AlertSettingsView())
             page("通知", "bell.badge", NotifySettingsView(m: model))
             page("锁频与风扇", "fan", FanSettingsView(m: model))
+            #if arch(x86_64)
             page("防连击", "keyboard", KeyboardSettingsView(m: model))
+            #endif
             page("自动处理", "bolt.shield", AutoKillSettingsView(m: model))
             page("通用", "gearshape", GeneralSettingsView(m: model))
 
@@ -872,10 +888,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         model.fanAuthorized = FanHelper.isAuthorized()
         model.sipKextAllowed = isSIPKextAllowed()
         model.msrDriverInstalled = FanHelper.isMSRDriverInstalled()
+        #if arch(x86_64)
         model.kbAccessibilityTrusted = KeyboardGuard.isAccessibilityTrusted()
         if UserDefaults.standard.bool(forKey: KB.enabled) && !kbGuard.stats.running && model.kbAccessibilityTrusted {
             kbGuard.reload()
         }
+        #endif
         NSApp.activate(ignoringOtherApps: true)
         settingsWindow?.makeKeyAndOrderFront(nil)
         // 打开时不要自动选中第一个输入框

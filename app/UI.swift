@@ -134,9 +134,11 @@ final class Model: ObservableObject {
     @Published var sipKextAllowed = false
     @Published var msrDriverInstalled = false
     @Published var perfLockOn = false
+    #if arch(x86_64)
     @Published var kbGuardOn = false
     @Published var kbAccessibilityTrusted = false
     @Published var kbStats = KBStats()
+    #endif
     @Published private var iconTick = 0
 
     /// 由 AppDelegate 注入的动作
@@ -173,10 +175,12 @@ final class Model: ObservableObject {
     var installMSRDriver: () -> Void = {}
     var removeMSRDriver: () -> Void = {}
     var openVoltageShiftDownload: () -> Void = {}
+    #if arch(x86_64)
     var toggleKBGuard: () -> Void = {}
     var reloadKBGuard: () -> Void = {}
     var requestKBAccessibility: () -> Void = {}
     var resetKBStats: () -> Void = {}
+    #endif
     var testNotify: () -> Void = {}
     var revealLog: () -> Void = {}
     var quit: () -> Void = {}
@@ -1537,7 +1541,8 @@ struct FanSettingsView: View {
     }
 }
 
-// MARK: - 键盘防连击（Unshaky 模式）
+#if arch(x86_64)
+// MARK: - 键盘防连击（Unshaky 模式 · 仅 Intel）
 
 struct KeyboardSettingsView: View {
     @ObservedObject var m: Model
@@ -1665,6 +1670,7 @@ struct KeyboardSettingsView: View {
         m.reloadKBGuard()
     }
 }
+#endif
 
 struct AutoKillSettingsView: View {
     @ObservedObject var m: Model
