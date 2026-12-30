@@ -4,7 +4,7 @@
 //   1. 默认关闭，用户按需开启；首次写入风扇需要一次性管理员授权安装极简 setuid 助手 macmon-fan。
 //   2. 助手只操作风扇 SMC 键并严格钳位到硬件 [minRPM, maxRPM]，不触碰任何其他 SMC 键。
 //   3. 退出应用、系统休眠、暂停监控或关闭风扇控制时，立即恢复系统自动控制。
-//   4. 死区防抖（转速变化 ≥4% 才写入）+ 回落温差（防频繁启停），极低开销。
+//   4. 温度滤波 + 平滑曲线 + 转速渐变（见 FanCurve.swift）+ 回落温差（防频繁启停），避免忽大忽小。
 import Foundation
 import Darwin
 import IOKit
@@ -68,7 +68,7 @@ enum PerfLockMode: String, CaseIterable, Identifiable {
     var summary: String {
         switch self {
         case .passive: return "不强行拉高风扇（交给系统或普通温控），仅通过硬件 MSR 与电源策略阻止高温降频；空闲照常省电"
-        case .precool: return "提前介入散热（50°C 起步、75°C 拉满），兼顾防降频与压温"
+        case .precool: return "提前介入散热（45°C 起沿平滑曲线提速、75°C 拉满），兼顾防降频与压温"
         case .max: return "风扇全程 100% 满速运行，适合长时间极限满载"
         }
     }
@@ -151,7 +151,7 @@ enum FanSpeedMode: String, CaseIterable, Identifiable {
 
     var summary: String {
         switch self {
-        case .auto: return "按温度与降频程度平滑无级调节转速，兼顾散热与噪音"
+        case .auto: return "按温度沿平滑曲线循序渐进地加减速，兼顾散热与噪音"
         case .max: return "触发后直接全速 100% 散热，尽快把温度压下来"
         }
     }
@@ -401,7 +401,8 @@ struct FanControlStatus: Equatable {
 
 final class FanController {
     private var tempActive = false
-    private var integralBoost: Double = 0
+    private var tempFilter = TempFilter()
+    private var ramp: FanRamp? = nil               // nil = 未接管转速
     private var lastThrottleAt: Double = -1e9
     private var lastAppliedPct: Int? = nil
     private var testUntil: Double = -1e9
@@ -451,7 +452,7 @@ final class FanController {
         failCount = 0
         backoffUntil = -1e9
         testUntil = monoNow() + seconds
-        lastAppliedPct = 100
+        lastAppliedPct = 100                       // ramp 保持不变，测试结束后直接回到原转速
         let ok = FanHelper.setMax()
         if ok { log("🌀 开始测试风扇全速（\(Int(seconds)) 秒后自动恢复）") }
         return ok
@@ -634,9 +635,11 @@ final class FanController {
             return st
         }
 
-        var tempPct: Int? = nil
-        var throttlePct: Int? = nil
-        var perfPct: Int? = nil
+        // 控制逻辑用滤波后的温度；界面文案仍显示实时温度
+        let smoothTemp = thermal.cpuTemp.map { tempFilter.update($0, now: now) }
+        var tempPct: Double? = nil
+        var throttlePct: Double? = nil
+        var perfPct: Double? = nil
         var triggerReason = ""
 
         // 0) 性能防降频路线（passive 不强行接管风扇，交给系统自动或普通温控）
@@ -655,20 +658,8 @@ final class FanController {
                     if thermal.isThrottling {
                         perfPct = 100
                         triggerReason = st.msrActive ? "MSR 防降频" : "防降频全速"
-                    } else if let temp = thermal.cpuTemp {
-                        let frac: Double
-                        if temp >= 75 {
-                            frac = 1.0
-                        } else if temp >= 65 {
-                            frac = 0.80 + (temp - 65.0) / 10.0 * 0.20
-                        } else if temp >= 55 {
-                            frac = 0.50 + (temp - 55.0) / 10.0 * 0.30
-                        } else if temp >= 50 {
-                            frac = 0.50
-                        } else {
-                            frac = 0.40
-                        }
-                        perfPct = Int((frac * 100).rounded())
+                    } else if let temp = thermal.cpuTemp, let smooth = smoothTemp {
+                        perfPct = fanCurve(smooth, lo: 45, hi: 75, from: 40, to: 100)
                         triggerReason = String(format: "%@ %.0f°C", st.msrActive ? "MSR 预冷" : "防降频预冷", temp)
                     } else {
                         perfPct = 75
@@ -679,33 +670,24 @@ final class FanController {
         }
 
         // 1) 保持温度路线（仅普通自动控扇开启时）
-        if cfg.enabled && (cfg.trigger == .temperature || cfg.trigger == .both), let temp = thermal.cpuTemp {
+        if cfg.enabled && (cfg.trigger == .temperature || cfg.trigger == .both),
+           let temp = thermal.cpuTemp, let smooth = smoothTemp {
             let stopTemp = cfg.targetTemp - cfg.hysteresis
-            if temp >= cfg.targetTemp || (tempActive && temp > stopTemp) {
+            if smooth >= cfg.targetTemp || (tempActive && smooth > stopTemp) {
                 tempActive = true
                 if cfg.speed == .max {
                     tempPct = 100
                 } else {
-                    let over = max(0, temp - cfg.targetTemp)
-                    let base = cfg.minSpeedPct / 100.0
-                    // 超过目标温度 0~20°C 线性映射到 base~100%，叠加带防饱和（anti-windup）的柔和积分项
-                    let prop = min(1.0, over / 20.0) * (1.0 - base)
-                    if temp > cfg.targetTemp + 1.0 && base + prop + integralBoost < 1.0 {
-                        integralBoost = min(0.35, integralBoost + 0.025)
-                    } else if temp < cfg.targetTemp - 1.0 {
-                        integralBoost = max(0, integralBoost - 0.04)
-                    }
-                    let frac = min(1.0, max(base, base + prop + integralBoost))
-                    tempPct = Int((frac * 100).rounded())
+                    // 目标温度处为起步转速，超出 15°C 时到 100%
+                    tempPct = fanCurve(smooth, lo: cfg.targetTemp, hi: cfg.targetTemp + 15,
+                                       from: cfg.minSpeedPct, to: 100)
                 }
                 triggerReason = String(format: "温控 %.0f°C", temp)
             } else {
                 tempActive = false
-                integralBoost = 0
             }
         } else {
             tempActive = false
-            integralBoost = 0
         }
 
         // 2) 降频启动路线（仅普通自动控扇开启时）
@@ -721,22 +703,21 @@ final class FanController {
                     } else {
                         // 根据限频幅度与当前温度平滑给到 65%–95%
                         let limitSeverity = Double(max(0, 100 - limit)) / 30.0
-                        let tempSeverity = thermal.cpuTemp.map { max(0, ($0 - 70.0) / 25.0) } ?? 0.4
+                        let tempSeverity = smoothTemp.map { max(0, ($0 - 70.0) / 25.0) } ?? 0.4
                         let sev = min(1.0, max(limitSeverity, tempSeverity))
-                        let frac = 0.65 + sev * 0.30
-                        throttlePct = Int((frac * 100).rounded())
+                        throttlePct = 65 + sev * 30
                     }
                 }
                 triggerReason = thermal.speedLimit < 100 ? "降频限速 \(thermal.speedLimit)%" : "系统过热降频"
             } else if now - lastThrottleAt < cfg.cooldownSec {
                 // 降频刚解除，持续吹风冷却几秒防止立刻再次降频
-                throttlePct = cfg.speed == .max ? 100 : max(Int(cfg.minSpeedPct), 60)
+                throttlePct = cfg.speed == .max ? 100 : max(cfg.minSpeedPct, 60)
                 triggerReason = "降频后冷却"
             }
         }
 
         // 合并路线：取最高转速需求（性能锁频优先标注）
-        var desiredPct: Int? = nil
+        var desiredPct: Double? = nil
         if let a = tempPct { desiredPct = a }
         if let b = throttlePct {
             if desiredPct == nil || b >= desiredPct! {
@@ -759,7 +740,11 @@ final class FanController {
             }
         }
 
-        if let pct = desiredPct {
+        // 不再需要散热时先平滑降到最低转速，再交回系统；若温度仍偏高则立即交回，由系统决定转速
+        let releasing = desiredPct == nil && (ramp?.level ?? 0) > 0 && (thermal.cpuTemp ?? 100) < 70
+        if releasing { triggerReason = "平滑回落" }
+
+        if let target = desiredPct ?? (releasing ? 0 : nil) {
             if now < backoffUntil {
                 st.active = false
                 st.targetPct = nil
@@ -767,9 +752,22 @@ final class FanController {
                 lastStatus = st
                 return st
             }
+            let pace: FanRamp.Pace
+            if msrThermalPaused || (lockActive && perf.mode == .max) || thermal.thermalState == .critical
+                || (cfg.speed == .max && (tempPct != nil || throttlePct != nil)) {
+                pace = .instant
+            } else if thermal.isThrottling || (thermal.cpuTemp ?? 0) >= 95 || (smoothTemp ?? 0) >= 88 {
+                pace = .urgent
+            } else {
+                pace = .smooth
+            }
+            let before = ramp
+            var next = ramp ?? FanRamp(level: Self.currentLevel(thermal.fans), now: now - 3)   // 从当前实际转速起步
+            next.step(toward: target, pace: pace, now: now)
+            ramp = next
+            let pct = Int(next.level.rounded())
             let needWrite = lastAppliedPct == nil
-                || abs(pct - lastAppliedPct!) >= 4
-                || (pct >= 100 && lastAppliedPct != 100)
+                || pct != lastAppliedPct
                 || !thermal.anyManual
             if needWrite {
                 let wasAuto = lastAppliedPct == nil
@@ -781,6 +779,7 @@ final class FanController {
                         log("🌀 自动风扇已启动（\(triggerReason) → \(pct >= 100 ? "拉满 100%" : "\(pct)%")）")
                     }
                 } else {
+                    ramp = before                  // 没写进去就不算数，下次从原位置继续
                     failCount += 1
                     let detail = wr.detail.isEmpty ? "无输出" : wr.detail
                     if failCount >= 3 {
@@ -793,10 +792,12 @@ final class FanController {
                 }
             }
             let effective = lastAppliedPct ?? pct
+            let goal = Int(target.rounded())
+            let trend = abs(goal - effective) >= Int(FanRamp.deadband) ? " → \(goal)%" : ""
             st.active = lastAppliedPct != nil
             st.targetPct = lastAppliedPct
             st.reason = lastAppliedPct != nil
-                ? "\(triggerReason) · \(effective >= 100 ? "全速" : "\(effective)%")"
+                ? "\(triggerReason) · \(effective >= 100 ? "全速" : "\(effective)%")\(trend)"
                 : "写入风扇转速失败"
         } else {
             if lastAppliedPct != nil || thermal.anyManual {
@@ -805,6 +806,7 @@ final class FanController {
                 }
             }
             lastAppliedPct = nil
+            ramp = nil
             st.active = false
             st.targetPct = nil
             if lockActive && perf.mode == .passive {
@@ -853,9 +855,15 @@ final class FanController {
         }
     }
 
+    /// 风扇当前实际转速在 [最低, 最高] 区间内的百分比（与助手 pct 命令同一刻度）
+    private static func currentLevel(_ fans: [FanInfo]) -> Double {
+        fans.map { ($0.currentRPM - $0.minRPM) / max(1, $0.maxRPM - $0.minRPM) * 100 }.max() ?? 0
+    }
+
     private func reset(keepPerfState: Bool = false) {
         tempActive = false
-        integralBoost = 0
+        tempFilter = TempFilter()
+        ramp = nil
         lastThrottleAt = -1e9
         lastAppliedPct = nil
         testUntil = -1e9

@@ -1517,7 +1517,7 @@ struct FanSettingsView: View {
                     NumberRow(label: "降频解除后继续冷却", value: $cooldownSec, unit: "秒")
                 }
             } header: { Text("参数") } footer: {
-                SectionNote("保持温度模式：温度 ≥ \(Int(targetTemp))°C 启动，降至 \(Int(max(30, targetTemp - hysteresis)))°C 以下交回系统自动；速率自动模式会按温差平滑加减速，避免忽快忽慢。")
+                SectionNote("保持温度模式：温度 ≥ \(Int(targetTemp))°C 启动，降至 \(Int(max(30, targetTemp - hysteresis)))°C 以下交回系统自动；速率自动模式按平滑曲线循序渐进地加减速，超出目标 15°C 时达到全速。")
             }
             .disabled(!enabled || !t.hasFans)
 
