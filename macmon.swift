@@ -131,7 +131,11 @@ func cmdStatus(_ rest: ArraySlice<String>) {
             parts.append(fansStr)
         }
         if d.thermal.isThrottling {
-            parts.append("正在降频（限速 \(min(d.thermal.speedLimit, d.thermal.schedulerLimit))%）")
+            if d.thermal.schedulerLimit < 100 {
+                parts.append("正在降频（限速 \(d.thermal.speedLimit)% / 调度 \(d.thermal.schedulerLimit)%）")
+            } else {
+                parts.append("正在降频（限速 \(d.thermal.speedLimit)%）")
+            }
         } else if d.thermal.lowPowerMode {
             parts.append("低电量模式（限频中）")
         } else {
@@ -160,7 +164,12 @@ func cmdStatus(_ rest: ArraySlice<String>) {
         let busy = 100 - c.idle
         if busy >= 85 {
             tips += 1
-            out(String(format: "  ❌ CPU 基本打满（忙 %.1f%%，系统态 %.1f%%）。系统态过高常见于 swap 疯狂换页或内核任务", busy, c.sys))
+            if c.sys >= 50 && d.thermal.isThrottling {
+                out(String(format: "  ❌ CPU 基本打满（忙 %.1f%%，系统态 %.1f%%），主要由内核降频/强制调度空转引起（限速 %d%%/调度 %d%%）",
+                           busy, c.sys, d.thermal.speedLimit, d.thermal.schedulerLimit))
+            } else {
+                out(String(format: "  ❌ CPU 基本打满（忙 %.1f%%，系统态 %.1f%%）。系统态过高常见于 swap 疯狂换页或内核任务", busy, c.sys))
+            }
         } else if busy >= 60 {
             tips += 1
             out("  ⚠️ CPU 占用偏高")
@@ -182,7 +191,11 @@ func cmdStatus(_ rest: ArraySlice<String>) {
         }
         if m.swapTotal > 0, Double(m.swapUsed) / Double(m.swapTotal) >= 0.5 {
             tips += 1
-            out("  ❌ Swap 用量过半 — 内存严重不足，这是卡顿主因")
+            if m.pressure != .normal || availMB < 512 {
+                out("  ❌ Swap 用量过半且内存紧张 — 内存不足是卡顿主因")
+            } else {
+                out("  ⚠️ Swap 用量过半（当前内存压力正常，若有降频优先排查散热/供电）")
+            }
         }
     }
     if let dsk = d.disk, dsk.freeGB < 20 {
@@ -191,7 +204,11 @@ func cmdStatus(_ rest: ArraySlice<String>) {
     }
     if d.thermal.isThrottling {
         tips += 1
-        out("  ❌ 机器过热，正在降频（CPU 限速 \(d.thermal.speedLimit)%）")
+        if d.thermal.schedulerLimit < 100 {
+            out("  ❌ 机器正在降频（CPU 限速 \(d.thermal.speedLimit)% / 调度限频 \(d.thermal.schedulerLimit)%）")
+        } else {
+            out("  ❌ 机器过热，正在降频（CPU 限速 \(d.thermal.speedLimit)%）")
+        }
     } else if d.thermal.lowPowerMode {
         tips += 1
         out("  ⚠️ 已开启低电量模式，系统会主动限制 CPU 频率")

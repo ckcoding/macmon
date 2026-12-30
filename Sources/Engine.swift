@@ -122,8 +122,23 @@ final class Engine {
                 let top = topAppsLine(byMem: false)
                 let appsSum = lastApps.reduce(0) { $0 + $1.pct } / Double(ProcessInfo.processInfo.activeProcessorCount)
                 if c.sys >= 50 && appsSum < busy / 2 {
-                    // 系统态极高但找不到哪个应用在吃 → 内核在疯狂换页/压缩内存
-                    b += "\n⚠️ CPU 主要耗在内核（系统态），不是某个应用在算，而是内存不足导致疯狂换页。请关掉内存大户：\(topAppsLine(byMem: true))"
+                    let throttled = thermal?.isThrottling == true
+                    let schedLimited = (thermal?.schedulerLimit ?? 100) < 100
+                    let memSwapHigh = mem.map {
+                        $0.pressure != .normal || ($0.swapTotal > 0 && Double($0.swapUsed) / Double($0.swapTotal) >= 0.6)
+                    } ?? false
+                    if throttled && (schedLimited || !memSwapHigh), let t = thermal {
+                        let limStr = t.schedulerLimit < 100
+                            ? "限速 \(t.speedLimit)% / 调度 \(t.schedulerLimit)%"
+                            : "限速 \(t.speedLimit)%"
+                        b += "\n⚠️ CPU 主要耗在内核（系统态），由系统过热降频/强制调度空转引起（\(limStr)），并非内存换页。"
+                        if !top.isEmpty { b += "\n当前大户：\(top)" }
+                        if memSwapHigh { b += "\n内存大户：\(topAppsLine(byMem: true))" }
+                    } else if memSwapHigh {
+                        b += "\n⚠️ CPU 主要耗在内核（系统态），不是某个应用在算，而是内存不足导致疯狂换页。请关掉内存大户：\(topAppsLine(byMem: true))"
+                    } else {
+                        b += "\n⚠️ CPU 主要耗在内核（系统态），非单一用户应用占用。" + (top.isEmpty ? "" : "当前大户：\(top)")
+                    }
                 } else if !top.isEmpty {
                     b += "\n大户：\(top)"
                 }
@@ -214,6 +229,7 @@ final class Engine {
                 var parts: [String] = []
                 if let c = t.cpuTemp { parts.append(String(format: "CPU %.0f°C", c)) }
                 if t.speedLimit < 100 { parts.append("限速 \(t.speedLimit)%") }
+                if t.schedulerLimit < 100 { parts.append("调度限频 \(t.schedulerLimit)%") }
                 let detail = parts.isEmpty ? "系统处于过热降频状态" : parts.joined(separator: "，")
                 let top = topAppsLine(byMem: false)
                 alert("thermal", "🌡 过热降频", detail + (top.isEmpty ? "" : "\nCPU 大户：\(top)"))

@@ -419,6 +419,7 @@ final class FanController {
     private var msrStopped = false
     private var lastMSREnabled = false
     private var lastLoggedSpeedLimit = 100
+    private var lastLoggedSchedLimit = 100
     private var lastStatus = FanControlStatus()
 
     private func setSleepPrevent(_ on: Bool) {
@@ -466,17 +467,21 @@ final class FanController {
         setSleepPrevent(lockActive && perf.preventSleep)
         st.sleepPrevented = sleepAssertionID != 0
         let now = monoNow()
-        // 记录明显降频/恢复事件，方便事后通过 macmon.log 排查散热与供电问题
-        let curLimit = min(thermal.speedLimit, thermal.schedulerLimit)
-        if (curLimit < 100 && lastLoggedSpeedLimit == 100)
-            || (curLimit == 100 && lastLoggedSpeedLimit < 100)
-            || (curLimit < 100 && abs(curLimit - lastLoggedSpeedLimit) >= 15) {
+        // 记录明显降频/恢复事件（分别追踪 speedLimit 与 schedulerLimit，防止只降调度时不记日志）
+        let speedChanged = (thermal.speedLimit < 100 && lastLoggedSpeedLimit == 100)
+            || (thermal.speedLimit == 100 && lastLoggedSpeedLimit < 100)
+            || (thermal.speedLimit < 100 && abs(thermal.speedLimit - lastLoggedSpeedLimit) >= 15)
+        let schedChanged = (thermal.schedulerLimit < 100 && lastLoggedSchedLimit == 100)
+            || (thermal.schedulerLimit == 100 && lastLoggedSchedLimit < 100)
+            || (thermal.schedulerLimit < 100 && abs(thermal.schedulerLimit - lastLoggedSchedLimit) >= 15)
+        if speedChanged || schedChanged {
             let tempStr = thermal.cpuTemp.map { String(format: "%.1f°C", $0) } ?? "N/A"
             let fanStr = thermal.fans.isEmpty
                 ? "无风扇"
                 : thermal.fans.map { String(format: "F%d=%.0frpm", $0.index, $0.currentRPM) }.joined(separator: ",")
             log("📉 降频状态变化: speed=\(thermal.speedLimit)% sched=\(thermal.schedulerLimit)% thermal=\(thermal.thermalState.rawValue) temp=\(tempStr) fans=[\(fanStr)]")
-            lastLoggedSpeedLimit = curLimit
+            lastLoggedSpeedLimit = thermal.speedLimit
+            lastLoggedSchedLimit = thermal.schedulerLimit
         }
         if lockActive {
             if !wasPerfLocked {

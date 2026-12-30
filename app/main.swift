@@ -275,7 +275,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         #else
         let archDiag = "AppleSilicon原生模式(无Intel-MSR)"
         #endif
-        logger.write("MacMon.app v\(VERSION) [\(ARCH_LABEL)] 启动（\(underAgent ? "守护模式" : "普通模式")）| model=\(hwModel) | cpu=\(cpuBrand) | mem=\(memGB)GB | macOS=\(osVer) | helper=\(helperVer) | \(archDiag)")
+        let akCfg = AutoKillConfig.load()
+        let akDiag: String
+        if !akCfg.enabled {
+            akDiag = "关闭"
+        } else if akCfg.scope == .allApps {
+            akDiag = "开启(全部非系统应用,排除\(akCfg.excludes.count)个,卡顿减负=\(akCfg.stallRelief ? "开" : "关"))"
+        } else {
+            akDiag = "开启(仅名单\(akCfg.names.count)个,卡顿减负=\(akCfg.stallRelief ? "开" : "关"))"
+        }
+        logger.write("MacMon.app v\(VERSION) [\(ARCH_LABEL)] 启动（\(underAgent ? "守护模式" : "普通模式")）| model=\(hwModel) | cpu=\(cpuBrand) | mem=\(memGB)GB | macOS=\(osVer) | helper=\(helperVer) | \(archDiag) | autokill=\(akDiag)")
 
         let logger = self.logger!
         engine = Engine(cfg: Config.load(.standard)) { [weak self] category, title, body in
@@ -341,6 +350,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
             self?.tickQ.async {
                 guard let self = self else { return }
                 self.engine.resetTransientState()
+                self.autoKiller.resetTransientState()
                 self.prevSelfCPU = selfCPUSeconds()
                 self.prevSelfWall = monoNow()
                 self.tickN = 0   // 下次 tick 立刻刷新磁盘卷列表
@@ -639,9 +649,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         snap.thermalSnap = thermal
         snap.fanStatus = fanStatus
 
-        // —— 自动处理（默认关闭；只处理名单内应用）——
+        // —— 自动处理（默认关闭；支持全部非系统应用或仅名单内应用 + 降频/过载卡顿减负）——
         if !paused.value,
            let (victim, reason) = autoKiller.decide(cfg: AutoKillConfig.load(), apps: snap.apps, cpu: cpu, mem: mem,
+                                                    thermal: thermal, load: snap.load,
                                                     frontPid: frontPid.value, frontPath: frontPath.value) {
             let grace = autoKillGrace
             logger.write("🤖 即将自动结束 \(victim.name)（\(victim.pids.count) 个进程）— \(reason)；\(Int(grace)) 秒后执行")

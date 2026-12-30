@@ -1675,38 +1675,69 @@ struct KeyboardSettingsView: View {
 struct AutoKillSettingsView: View {
     @ObservedObject var m: Model
     @AppStorage(AK.on) private var on = false
+    @State private var scopeRaw: String = AK.currentScope().rawValue
     @AppStorage(AK.list) private var list = ""
+    @AppStorage(AK.exclude) private var excludeList = ""
+    @AppStorage(AK.stallRelief) private var stallRelief = true
+    @AppStorage(AK.stallSec) private var stallSec = 60.0
     @AppStorage(AK.cpu) private var cpu = 200.0
     @AppStorage(AK.cpuSec) private var cpuSec = 180.0
     @AppStorage(AK.memGB) private var memGB = 3.0
     @State private var typed = ""
 
+    private var scope: AutoKillScope { AutoKillScope(rawValue: scopeRaw) ?? .allApps }
+
+    private var activeRaw: String {
+        get { scope == .allApps ? excludeList : list }
+    }
+    private func setActiveRaw(_ v: String) {
+        if scope == .allApps { excludeList = v } else { list = v }
+    }
     private var names: [String] {
-        list.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        activeRaw.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
     private func add(_ n: String) {
         let n = n.trimmingCharacters(in: .whitespaces)
         guard !n.isEmpty, !names.contains(n), !AK.neverKill.contains(n) else { return }
-        list = (names + [n]).joined(separator: "\n")
+        setActiveRaw((names + [n]).joined(separator: "\n"))
     }
-    private func remove(_ n: String) { list = names.filter { $0 != n }.joined(separator: "\n") }
-    /// 可加入名单的：正在运行、是真正的 .app、不在禁止名单、还没加
+    private func remove(_ n: String) { setActiveRaw(names.filter { $0 != n }.joined(separator: "\n")) }
+    /// 可加入当前列表的：正在运行、是真正的 .app、不在系统禁止名单、还没加
     private var candidates: [AppUsage] {
-        m.snap.apps.filter { $0.appPath != nil && !AK.neverKill.contains($0.name) && !names.contains($0.name) }
-            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        m.snap.apps.filter {
+            guard let p = $0.appPath else { return false }
+            if p.hasPrefix("/System/Library/") || p.hasPrefix("/Library/Apple/") { return false }
+            return !AK.neverKill.contains($0.name) && !names.contains($0.name)
+        }
+        .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
     var body: some View {
         Form {
             Section {
                 Toggle(isOn: $on) {
-                    Text("自动结束失控的应用")
-                    Text("只处理名单里的应用，而且要系统真的卡住时才动手")
+                    Text("自动结束导致卡顿的应用")
+                    Text("系统严重卡顿或降频过载时，经 10 秒倒计时通知后自动结束元凶应用")
                 }
+                Picker("处理范围", selection: $scopeRaw) {
+                    ForEach(AutoKillScope.allCases) { Text($0.title).tag($0.rawValue) }
+                }
+                .pickerStyle(.segmented)
+                .disabled(!on)
+                .onChange(of: scopeRaw) { _, v in
+                    UserDefaults.standard.set(v, forKey: AK.scope)
+                    typed = ""
+                }
+            } footer: {
+                SectionNote(scope.summary)
             }
+
             Section {
                 if names.isEmpty {
-                    Text("还没有应用。名单为空时不会自动结束任何应用。").foregroundStyle(.secondary)
+                    Text(scope == .allApps
+                         ? "暂无排除应用（系统组件与当前前台应用始终自动受保护）。"
+                         : "还没有应用。名单为空时不会自动结束任何应用。")
+                        .foregroundStyle(.secondary)
                 }
                 ForEach(names, id: \.self) { n in
                     HStack(spacing: 8) {
@@ -1721,26 +1752,38 @@ struct AutoKillSettingsView: View {
                     Menu {
                         if candidates.isEmpty { Text("没有可添加的应用") }
                         ForEach(candidates, id: \.name) { a in Button(a.name) { add(a.name) } }
-                    } label: { Label("添加正在运行的应用", systemImage: "plus") }
+                    } label: { Label(scope == .allApps ? "添加排除应用" : "添加正在运行的应用", systemImage: "plus") }
                     .fixedSize()
                     TextField("", text: $typed, prompt: Text("或输入应用名后回车"))
                         .labelsHidden().textFieldStyle(.roundedBorder)
                         .onSubmit { add(typed); typed = "" }
                 }
-            } header: { Text("自动处理名单") } footer: {
-                SectionNote("Finder、Dock、WindowServer、MacMon 等系统组件即使加入也不会被处理。")
+            } header: {
+                Text(scope == .allApps ? "排除白名单（永不自动结束）" : "自动处理名单")
+            } footer: {
+                SectionNote(scope == .allApps
+                            ? "已自动保护 Finder、Dock、WindowServer、MacMon 等全部系统组件，以及你当前正在使用的前台应用。建议把代理软件、IDE 或不想被打断的应用加入排除白名单。"
+                            : "Finder、Dock、WindowServer、MacMon 等系统组件即使加入也不会被处理。")
             }
             .disabled(!on)
+
             Section {
-                NumberRow(label: "应用合计 CPU 超过", value: $cpu, unit: "%")
+                Toggle(isOn: $stallRelief) {
+                    Text("降频 / 高负载卡顿减负")
+                    Text("系统严重降频或负载过载时，按有效算力动态下调阈值，避免单应用达不到 200% 而漏杀")
+                }
+                NumberRow(label: "卡顿减负持续", value: $stallSec, unit: "秒")
+                    .disabled(!stallRelief)
+                NumberRow(label: "常规应用合计 CPU 超过", value: $cpu, unit: "%")
                 NumberRow(label: "并持续", value: $cpuSec, unit: "秒")
-                NumberRow(label: "或内存告急时应用占用超过", value: $memGB, unit: "GB")
+                NumberRow(label: "内存告急时应用占用超过", value: $memGB, unit: "GB")
             } header: { Text("触发条件") } footer: {
-                SectionNote("还必须同时满足：整机 CPU ≥ 80% 或内存压力严重 · 不是你正在使用的前台应用 · 距上次自动结束超过 10 分钟。动手前 10 秒会通知你，可点「保留」取消（30 分钟内不再处理它）；倒计时期间切到该应用也会取消。之后先请求正常退出（可保存），5 秒后仍未退出才强制结束。")
+                SectionNote("安全阀：永不结束系统组件和你正在使用的前台应用 · 10 分钟内最多处理 1 个 · 动手前 10 秒通知你，点「保留」取消（30 分钟豁免），切到该应用也会取消（10 分钟豁免）· 先请求正常退出（可保存），5 秒后仍未退出才强制结束。")
             }
             .disabled(!on)
         }
         .formStyle(.grouped)
+        .onAppear { scopeRaw = AK.currentScope().rawValue }
     }
 }
 
