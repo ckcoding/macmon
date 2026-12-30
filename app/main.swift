@@ -247,6 +247,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     #if arch(x86_64)
     let kbGuard = KeyboardGuard()
     #endif
+    let inputLock = InputLock()
     var latest = Snapshot()
     var statusItem: NSStatusItem!
     let popover = NSPopover()
@@ -300,6 +301,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         }
         kbGuard.reload()
         #endif
+        inputLock.onLog = { [weak self] in self?.logger.write($0) }
+        inputLock.onChange = { [weak self] in self?.model.inputLock = $0 }
+        inputLock.reload()
         trackFrontmost()
         setupStatusItem()
 
@@ -367,6 +371,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         #if arch(x86_64)
         kbGuard.stop()
         #endif
+        inputLock.stop()
         tickQ.sync {
             fanController.restoreAuto { self.logger?.write($0) }
         }
@@ -447,6 +452,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
             self?.kbGuard.resetStats()
         }
         #endif
+        model.toggleInputLock = { [weak self] in
+            guard let self = self else { return }
+            let next = !IL.isEnabled()
+            UserDefaults.standard.set(next, forKey: IL.enabled)
+            self.inputLock.reload()
+            self.model.showToast(next ? "已开启锁定千问输入法" : "已关闭锁定千问输入法", ok: true)
+        }
         model.togglePerfLock = { [weak self] in
             guard let self = self else { return }
             let next = !UserDefaults.standard.bool(forKey: PL.enabled)
@@ -736,6 +748,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         #if arch(x86_64)
         menu.addItem(withTitle: model.kbGuardOn ? "关闭键盘防连击" : "开启键盘防连击", action: #selector(menuToggleKBGuard), keyEquivalent: "").target = self
         #endif
+        menu.addItem(withTitle: IL.isEnabled() ? "关闭锁定千问输入法" : "开启锁定千问输入法", action: #selector(menuToggleInputLock), keyEquivalent: "").target = self
         if latest.thermalSnap.hasFans && (latest.fanStatus.active || latest.thermalSnap.anyManual) {
             menu.addItem(withTitle: "恢复风扇系统自动", action: #selector(menuRestoreFan), keyEquivalent: "").target = self
         }
@@ -753,6 +766,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     #if arch(x86_64)
     @objc private func menuToggleKBGuard() { model.toggleKBGuard() }
     #endif
+    @objc private func menuToggleInputLock() { model.toggleInputLock() }
     @objc private func menuRestoreFan() { model.restoreFanAuto() }
     @objc private func menuQuit() { NSApp.terminate(nil) }
 

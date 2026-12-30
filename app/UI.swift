@@ -139,6 +139,7 @@ final class Model: ObservableObject {
     @Published var kbAccessibilityTrusted = false
     @Published var kbStats = KBStats()
     #endif
+    @Published var inputLock = InputLockStatus()
     @Published private var iconTick = 0
 
     /// 由 AppDelegate 注入的动作
@@ -181,6 +182,7 @@ final class Model: ObservableObject {
     var requestKBAccessibility: () -> Void = {}
     var resetKBStats: () -> Void = {}
     #endif
+    var toggleInputLock: () -> Void = {}
     var testNotify: () -> Void = {}
     var revealLog: () -> Void = {}
     var quit: () -> Void = {}
@@ -1792,6 +1794,17 @@ struct GeneralSettingsView: View {
     @AppStorage(K.showTempInMenuBar) private var showTemp = false
     @AppStorage(K.showFanInMenuBar) private var showFan = true
 
+    private var inputLockText: (String, Color) {
+        switch m.inputLock.state {
+        case .off: return ("未开启", .secondary)
+        case .active: return ("已锁定 · 本次运行切回 \(m.inputLock.restored) 次", .green)
+        case .secureInput: return ("正在输入密码，暂不切换", .secondary)
+        case .backingOff: return ("有其他软件在反复切换输入法，稍后重试", .orange)
+        case .notInstalled: return ("没有找到千问输入法", .orange)
+        case .failed: return ("切换失败，稍后重试", .orange)
+        }
+    }
+
     var body: some View {
         Form {
             Section {
@@ -1814,6 +1827,17 @@ struct GeneralSettingsView: View {
                 }
                 .onChange(of: showFan) { _, _ in m.refreshStatusBar() }
             } header: { Text("运行") }
+            Section {
+                Toggle(isOn: Binding(get: { m.inputLock.state != .off }, set: { _ in m.toggleInputLock() })) {
+                    Text("锁定千问输入法")
+                    Text("输入法被切走时自动切回千问")
+                }
+                LabeledContent("状态") {
+                    Text(inputLockText.0).foregroundStyle(inputLockText.1).monospacedDigit()
+                }
+            } header: { Text("输入法") } footer: {
+                SectionNote("开启后手动切到其他输入法也会被切回；输入英文请用千问自带的中英文切换，要用别的输入法请先关闭此项。密码框由系统强制使用 ABC，期间不会干预。")
+            }
             Section {
                 LabeledContent("报警与诊断日志") {
                     Button("在访达中显示") { m.revealLog() }
